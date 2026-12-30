@@ -52,7 +52,8 @@ class OrderIdentity:
         self.side = side
         # Only for stocks: a futures report names the month behind TXFR1.
         self.code = code
-        self.created = time.monotonic()
+        # Whether a New report on a later day showed another order like this.
+        self.superseded = False
 
     def conflicts(self, other: "OrderIdentity") -> bool:
         """Return whether both describe different orders."""

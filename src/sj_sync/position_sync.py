@@ -354,6 +354,10 @@ class PositionSync:
                     logger.warning(f"Order ID {base[1]} is used by another order")
                     # A query tells the order number if it is still unknown.
                     self._recovery.request(base[0], RECHECK_SECONDS, forced=True)
+            if is_new:
+                for other in keys:
+                    if other != key and self._is_past_order(other, True):
+                        self._identities[other].superseded = True
             if trade is not None:
                 for other in keys:
                     if other != key and self._trades.get(other) is trade:
@@ -363,6 +367,8 @@ class PositionSync:
     def _is_past_order(self, key: Tuple[str, str], is_new: bool) -> bool:
         """Return whether a report now must be for a later order with this ID."""
         ledger = self._ledgers.get(key)
+        if self._identities[key].superseded:
+            return True
         return ledger is not None and (
             ledger.is_from_another_day
             or (is_new and ledger.new_reported and ledger.day != trading_day())

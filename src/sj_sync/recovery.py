@@ -304,6 +304,9 @@ class RecoveryScheduler:
                 RECHECK_SECONDS
             ):
                 request.due = now + RECHECK_SECONDS[request.rechecks]
+                if request.confirm_at:
+                    confirm = max(request.confirm_at, now + MIN_INTERVAL_SECONDS)
+                    request.due = min(request.due, confirm)
                 request.rechecks += 1
                 request.forced = True
             elif request.confirm_at:

@@ -269,6 +269,16 @@ class TestReconnect:
         sync._recovery.request(ACCOUNT, 0.05, forced=True)
         assert wait_until(lambda: server.api.update_status.call_count == 3)
 
+    def test_due_follow_up_comes_before_a_recheck(self, server, sync, monkeypatch):
+        monkeypatch.setattr(recovery_module, "FOLLOW_UP_SECONDS", 0.2)
+        monkeypatch.setattr(recovery_module, "RECHECK_SECONDS", (60, 60, 60))
+        server.api.quote.emit(13)
+        assert wait_until(lambda: server.api.update_status.call_count == 1)
+        server.during_query = lambda: time.sleep(0.3)
+        server.deal("1")  # The answer does not have this deal: RECHECK.
+        sync._recovery.request(ACCOUNT, 0.05, forced=True)
+        assert wait_until(lambda: server.api.update_status.call_count >= 3)
+
     def test_first_positions_without_a_deal_of_the_day(self, server):
         """Yesterday's 2 look like today's deal of 2, but the answer is behind."""
         server.trade.status = server.status(Status.PartFilled, [("1", 2)])
@@ -1357,6 +1367,33 @@ class TestReusedOrderId:
         assert wait_until(lambda: len(sync.list_trades()) == 3, timeout=4)
         new = sync.list_trades()[-1]
         assert (new.order.action, new.status.deal_quantity) == (Action.Sell, 0)
+
+    @pytest.mark.parametrize("seqno", ["000001", "000000"])
+    def test_open_order_of_yesterday_with_the_same_number(
+        self, server, sync, monkeypatch, seqno
+    ):
+        """ID, order number, stock and side are the same; only the day differs."""
+        server.api.list_trades.side_effect = lambda: []
+        sync._trades.clear()
+        sync._ledgers.clear()
+        sync._order_keys.clear()
+        self.new_order(server, "A0001", seqno=seqno)
+        assert wait_until(lambda: len(sync.list_trades()) == 1, timeout=4)
+        old = sync.list_trades()[0]
+
+        self.next_day(monkeypatch)
+        new = self.native(server, code="2330")
+        new.order.seqno = seqno
+        if seqno != "000000":
+            server.api.list_trades.side_effect = lambda: [new]
+        self.new_order(server, "A0001", seqno=seqno)
+        assert wait_until(lambda: len(sync.list_trades()) == 2, timeout=4)
+        new.order.ordno = "A0001"
+        server.deal("1", quantity=2, seqno=seqno, ordno="A0001001")
+        latest = sync.list_trades()[-1]
+        assert latest is not old
+        assert old.order is not latest.order
+        assert (old.status.deal_quantity, latest.status.deal_quantity) == (0, 2)
 
     def test_query_of_the_shared_number_is_ignored(self, server, sync):
         shared = SimpleNamespace(
