@@ -1110,7 +1110,8 @@ class PositionSync:
                 for book in changed
             }
             unconfirmed = self._unconfirmed_positions.pop(account_key, {})
-            confirmations = self._confirmations.pop(account_key, 0) if final else 0
+            confirmations = self._confirmations.pop(account_key, 0)
+            confirmations = confirmations if final else 0
             more = final and confirmations < MAX_CONFIRMATIONS
             if not changed:
                 if explained or suspect:
@@ -1160,16 +1161,23 @@ class PositionSync:
         return trade.contract.code, cond == StockOrderCond.Cash
 
     def _missed_deals(self, account: Account, missed: Deals) -> MissedDeals:
-        """Return the signed quantity of each missed deal, by book."""
+        """Return the signed quantity of each missed deal, by book, oldest first."""
         account_key = self._get_account_key(account)
         is_stock = account.account_type == AccountType.Stock
         result: MissedDeals = {}
         with self._trade_lock:
+            found = []
             for order_id, seq in missed:
                 key = (account_key, order_id)
                 trade, ledger = self._trades.get(key), self._ledgers.get(key)
                 if trade is None or ledger is None or seq not in ledger.deals:
                     continue
+                ts = ledger.deals[seq].ts
+                ts = float(ts) if isinstance(ts, (int, float)) else 0.0
+                found.append((ts, seq.zfill(12), order_id, seq, trade, ledger))
+            for _ts, _order, order_id, seq, trade, ledger in sorted(
+                found, key=lambda item: item[:3]
+            ):
                 sign = 1 if trade.order.action == Action.Buy else -1
                 book = self._trade_book(trade)
                 # A futures order may carry an order_cond that means nothing.
@@ -2134,18 +2142,50 @@ class PositionSync:
                 logger.info("Positions changed since the API query; keeping local ones")
             elif self._changed_books(account, positions):
                 logger.warning(f"Local positions of {account_key} differed from API")
-                applied = set(self._position_deals.get(account_key, set()))
+                changed = self._changed_books(account, positions)
+                applied = self._position_deals.setdefault(account_key, set())
                 missed = self._known_deals(account_key) - applied
                 missed_deals = self._missed_deals(account, missed)
-                # Missed deals are only in the answer if they explain it.
-                for book in self._explained(account, missed_deals, positions):
-                    applied.update(missed_deals[book])
-                self._replace_positions(account, positions, applied)
-                if missed - applied:
+                covered: MissedDeals = {}
+                books = set()
+                for book in changed:
+                    # The answer has the oldest of the missed deals, if any. Which
+                    # ones must be certain, as the others are still to be counted.
+                    contained = self._oldest_deals(
+                        missed_deals.get(book, {}),
+                        self._moved(account, book, positions),
+                    )
+                    if contained is not None:
+                        covered[book] = contained
+                        books.add(book)
+                    elif book not in missed_deals:
+                        books.add(book)
+                books = {
+                    book
+                    for book in books
+                    if not self._half_done(
+                        account, book, books, missed_deals, positions
+                    )
+                }
+                self._take_answer(account, books, positions, covered)
+                done = {deal for book in books for deal in covered.get(book, {})}
+                if changed - books or missed - done:
                     self._suspect_positions.add(account_key)
                     self._recovery.request(
                         account_key, POSITION_QUIET_SECONDS, forced=True
                     )
+
+    @staticmethod
+    def _oldest_deals(
+        deals: Dict[Tuple[str, str], int], moved: int
+    ) -> Optional[Dict[Tuple[str, str], int]]:
+        """Return the oldest deals that add up to ``moved``, or None if unclear."""
+        items, total, matches = list(deals.items()), 0, []
+        for count, (_deal, quantity) in enumerate(items, 1):
+            total += quantity
+            if total == moved:
+                matches.append(count)
+        return dict(items[: matches[0]]) if len(matches) == 1 else None
 
     def _convert_api_positions(
         self, api_positions, account: Account

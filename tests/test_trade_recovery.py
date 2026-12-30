@@ -2109,6 +2109,34 @@ class TestPositionConfirmation:
             assert idle(sync)
             assert sum(p.quantity for p in sync._get_local_positions()) == 2
 
+    def test_smart_sync_knows_which_missed_deal_it_got(self, server, monkeypatch):
+        """A later deal must not be taken for one the answer already had."""
+        with PositionSync(server.api, sync_threshold=60) as sync:
+            server.answer = server.status(Status.PartFilled, [("1", 1), ("2", 1)])
+            sync._query_trades(server.account)
+            server.held = 1
+            assert held(sync) == 1
+            sync._executor.submit(lambda: None).result()
+            assert sync._position_deals[ACCOUNT] == {("order-1", "1")}
+            server.held = 2
+            server.deal("2")
+            # The third deal fills between the two queries of the recovery.
+            server.held = 3
+            sync._recover_once(ACCOUNT, 3, 1000)
+            server.deal("3")
+            server.answer = server.status(Status.PartFilled, [(n, 1) for n in "123"])
+            assert idle(sync)
+            assert sum(p.quantity for p in sync._get_local_positions()) == 3
+
+    @pytest.mark.parametrize(
+        "deals, moved, count",
+        [([1, 1], 1, 1), ([1, 1], 2, 2), ([1, 1], 3, None), ([2, -1, 1], 2, None)],
+    )
+    def test_oldest_deals(self, deals, moved, count):
+        items = {("order", str(n)): quantity for n, quantity in enumerate(deals)}
+        found = PositionSync._oldest_deals(items, moved)
+        assert (None if found is None else len(found)) == count
+
     def test_margin_sells_missing_from_the_answer_hold_back_cash(self, server, sync):
         """Two margin lots sold, one bought back and one bought in cash."""
         make = TestRepeatedDisconnection
