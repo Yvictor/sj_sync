@@ -403,10 +403,16 @@ class PositionSync:
 
     def _release_trade(self, key: Tuple[str, str]) -> None:
         """Stop writing to a Trade that Shioaji turned into another order."""
-        self._trades.pop(key, None)
+        trade, identity = self._trades.pop(key, None), self._identities.get(key)
         ledger, facts = self._ledgers.pop(key, None), self._order_facts.pop(key, None)
-        if ledger is not None and facts is not None and ledger.deals:
-            # Its deals still changed today's positions.
+        another = (
+            trade is not None
+            and identity is not None
+            and identity.conflicts(self._identity_of(trade))
+        )
+        if another and ledger is not None and facts is not None and ledger.deals:
+            # Its deals still changed today's positions. If it is the same order
+            # under another key, that key has them.
             deals = list(ledger.deals.values())
             facts.status = SimpleNamespace(
                 id=key[1],
@@ -441,14 +447,22 @@ class PositionSync:
         """Return the SDK's list and the orders missing from it as their ID is reused."""
         listed = list(self.api.list_trades())
         objects = {id(trade) for trade in listed}
+        unlisted = []
         with self._trade_lock:
-            unlisted = [
-                self._trades[key]
-                for base, keys in self._order_keys.items()
-                if base[0] == account_key and len(keys) > 1
-                for key in keys
-                if key in self._trades and id(self._trades[key]) not in objects
-            ]
+            for base, keys in self._order_keys.items():
+                if base[0] != account_key or len(keys) < 2:
+                    continue
+                shown = [
+                    self._identity_of(t) for t in listed if self._base_key(t) == base
+                ]
+                unlisted += [
+                    self._trades[key]
+                    for key in keys
+                    if key in self._trades
+                    and id(self._trades[key]) not in objects
+                    # It may still be the same order as a listed one.
+                    and all(self._identities[key].conflicts(other) for other in shown)
+                ]
         return [*listed, *unlisted, *self._replaced(account_key)]
 
     def _tracked(self, key: Tuple[str, str]) -> Optional[Trade]:

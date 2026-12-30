@@ -2246,6 +2246,39 @@ class TestPositionConfirmation:
             local = sync._stock_positions[ACCOUNT]["2330", margin]
             assert (local.quantity, local.yd_offset_quantity) == (4, 2)
 
+    @pytest.mark.parametrize("threshold", [0, 60])
+    def test_deals_count_once_for_an_order_with_two_trades(self, server, threshold):
+        """The Trade of Shioaji came after the one made from the reports."""
+        make, margin = TestRepeatedDisconnection, StockOrderCond.MarginTrading
+        now = time.time()
+        reported = make.filled(server, "1", Action.Sell, margin)
+        reported.status.deals[0].ts = now
+        trades, rows = [reported], [make.row(4, 5, margin)]
+        server.api.list_trades.side_effect = lambda: list(trades)
+        server.api.list_positions.side_effect = lambda **_kwargs: list(rows)
+        server.api.update_status.side_effect = lambda *_args, **_kwargs: None
+        with PositionSync(server.api, sync_threshold=threshold) as sync:
+            native = make.filled(server, "1", Action.Sell, margin)
+            deal = native.status.deals[0]
+            deal.ts = now
+            native.order.ordno = ""
+            native.status = server.status(Status.Submitted, [], order_quantity=1)
+            native.status.id = native.order.id
+            trades[:] = [native]
+            sync._refresh_trade_references()
+            assert len(sync._trades) == 2
+            native.order.ordno = reported.order.ordno
+            native.status = server.status(Status.Filled, [], order_quantity=1)
+            native.status.id, native.status.deals = native.order.id, [deal]
+            native.status.deal_quantity = 1
+            offsets = sync._sum_yd_offsets(server.account)
+            assert offsets == {("2330", margin, Action.Sell): 1}
+            sync.sync_from_api()
+            assert idle(sync)
+            assert len(sync._trades) == 1
+            local = sync._stock_positions[ACCOUNT]["2330", margin]
+            assert (local.quantity, local.yd_offset_quantity) == (4, 1)
+
     def test_smart_sync_tells_margin_from_short(self, server):
         """After a short sell only: margin 5 and short 1, not margin 4."""
         make = TestRepeatedDisconnection
