@@ -951,18 +951,23 @@ class TestRepeatedDisconnection:
             cash: held_lots("2317", 1, 2, 1, cash[1]),
         }
         sold = SimpleNamespace(
-            order=SimpleNamespace(action=Action.Sell),
+            order=SimpleNamespace(action=Action.Sell, account=account),
             contract=SimpleNamespace(code="2317"),
             status=server.status(Status.Filled, [("9", 1)]),
         )
         sync._trades = {(ACCOUNT, "order-9"): sold}
-        covered = sync._repair_offsets(
-            account, {("order-9", "9"), ("unknown", "1")}, answer
-        )
-        assert covered == {("order-9", "9")}
+        missed = {("order-9", "9"), ("unknown", "1")}
+        # Reported, but not in the list that the answer's offsets came from.
+        server.api.list_trades.side_effect = lambda: []
+        assert sync._repair_offsets(account, missed, answer) == set()
+        server.api.list_trades.side_effect = lambda: [sold]
+        assert sync._repair_offsets(account, missed, answer) == {("order-9", "9")}
         local = sync._stock_positions[ACCOUNT]
         assert local[margin].yd_offset_quantity == 1
         assert local[cash].yd_offset_quantity == 1
+        # An empty answer does not explain a buy; it may be behind.
+        sold.order.action = Action.Buy
+        assert sync._repair_offsets(account, missed, {}) == set()
 
     def test_many_short_disconnections(self, server, network):
         with PositionSync(server.api) as sync:

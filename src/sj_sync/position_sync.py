@@ -1127,33 +1127,44 @@ class PositionSync:
         The quantities already agree. Each stock is checked on its own: yesterday's
         lots plus today's deals must give the answer. Returns the deals now covered.
         """
-        if not missed or account.account_type != AccountType.Stock:
+        if self._closed or not missed or account.account_type != AccountType.Stock:
             return set()
         account_key = self._get_account_key(account)
         answer = cast(Dict[Tuple[str, StockOrderCond], StockPosition], positions)
+        opened: Dict[str, int] = {}
+        for position in answer.values():
+            sign = 1 if position.direction == Action.Buy else -1
+            opened[position.code] = opened.get(position.code, 0) + sign * (
+                position.quantity - position.yd_quantity
+            )
+
+        def net(trades: Iterable[Trade]) -> Dict[str, int]:
+            total: Dict[str, int] = {}
+            for trade in trades:
+                if self._get_account_key(trade.order.account) == account_key:
+                    sign = 1 if trade.order.action == Action.Buy else -1
+                    code = trade.contract.code
+                    quantity = sign * trade.status.deal_quantity
+                    total[code] = total.get(code, 0) + quantity
+            return total
+
+        # The answer's offsets come from the SDK's own list, which may still lack
+        # a deal that was already reported.
+        listed = net(self.api.list_trades())
         with self._trade_lock:
             codes = {
                 (order_id, seq): trade.contract.code
                 for order_id, seq in missed
                 if (trade := self._trades.get((account_key, order_id)))
             }
-            total = dict.fromkeys(codes.values(), 0)
-            for key, trade in self._trades.items():
-                code = trade.contract.code
-                if key[0] == account_key and code in total:
-                    sign = 1 if trade.order.action == Action.Buy else -1
-                    total[code] += sign * trade.status.deal_quantity
-        held = {position.code for position in answer.values()}
-        for position in answer.values():
-            if position.code in total:
-                sign = 1 if position.direction == Action.Buy else -1
-                total[position.code] -= sign * (
-                    position.quantity - position.yd_quantity
-                )
-        # A stock that was closed out may be missing from the answer.
-        right = {code for code, left in total.items() if not left or code not in held}
-        covered = {deal for deal, code in codes.items() if code in right}
+            known = net(self._trades.values())
+        covered = {
+            deal
+            for deal, code in codes.items()
+            if listed.get(code, 0) == known.get(code, 0) == opened.get(code, 0)
+        }
         if covered:
+            right = {codes[deal] for deal in covered}
             local = self._stock_positions.setdefault(account_key, {})
             local.update({key: p for key, p in answer.items() if p.code in right})
             self._position_deals.setdefault(account_key, set()).update(covered)
