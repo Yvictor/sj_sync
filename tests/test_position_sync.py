@@ -1,7 +1,19 @@
 """Tests for PositionSync real-time position tracking."""
 
+import random
+from types import SimpleNamespace
 from unittest.mock import Mock
-from sj_sync.shioaji_compat import Action, OrderState, StockOrderCond
+
+import pytest
+
+from sj_sync.shioaji_compat import (
+    Action,
+    OrderState,
+    SjStockPosition,
+    Status,
+    StockOrderCond,
+    Unit,
+)
 
 from sj_sync.position_sync import PositionSync
 from sj_sync.models import FuturesPosition, StockPosition
@@ -1673,3 +1685,156 @@ class TestNormalizeCompatibility:
         assert sync._normalize_cond("MarginTrading") == "margin-attr"
         assert sync._normalize_cond("LegacyCond") == "legacy-cond"
         assert sync._normalize_cond("InvalidCond") == "cash-attr"
+
+
+class TestWholeLotStockDeals:
+    """Whole-lot deals give the same quantity as the server would show."""
+
+    @staticmethod
+    def make_sync(mock_api, quantity=0, **options):
+        from sj_sync.shioaji_compat import AccountType
+        from tests.conftest import create_mock_account
+
+        account = create_mock_account("9100", "1234567", AccountType.Stock)
+        mock_api.list_accounts.return_value = [account]
+        mock_api.stock_account = account
+        mock_api.list_trades.return_value = []
+
+        def positions(unit=None, **_kwargs):
+            if not quantity:
+                return []
+            position = Mock(spec=SjStockPosition)
+            position.code = "2330"
+            position.direction = Action.Buy
+            position.quantity = quantity * (1000 if unit == Unit.Share else 1)
+            position.yd_quantity = position.quantity
+            position.cond = StockOrderCond.Cash
+            return [position]
+
+        mock_api.list_positions.side_effect = positions
+        return PositionSync(mock_api, **options), account
+
+    @staticmethod
+    def deal(sync, account, action, quantity, cond="Cash"):
+        sync.on_order_deal_event(
+            OrderState.StockDeal,
+            create_stock_deal(account, "2330", action, quantity, 500.0, cond),
+        )
+
+    @pytest.mark.parametrize("sold, left", [(1, 2), (2, 1), (3, 0)])
+    def test_one_sell_closes_today_and_yesterday(self, mock_api, sold, left):
+        sync, account = self.make_sync(mock_api, quantity=2)
+        self.deal(sync, account, "Buy", 1)
+        self.deal(sync, account, "Sell", sold)
+        positions = sync.list_positions()
+        assert sum(p.quantity for p in positions) == left
+        assert all(p.direction == Action.Buy for p in positions)
+        assert all(p.yd_remaining_quantity == left for p in positions)
+
+    def test_random_cash_deals_match_the_net_quantity(self, mock_api):
+        generator = random.Random(1230)
+        for _ in range(300):
+            start = net = generator.randint(0, 5)
+            sync, account = self.make_sync(mock_api, quantity=start)
+            deals = []
+            for _ in range(generator.randint(1, 12)):
+                action = generator.choice(["Buy", "Sell"])
+                quantity = generator.randint(1, 4)
+                deals.append((action, quantity))
+                self.deal(sync, account, action, quantity)
+                net += quantity if action == "Buy" else -quantity
+                local = sum(
+                    p.quantity if p.direction == Action.Buy else -p.quantity
+                    for p in sync.list_positions()
+                )
+                assert local == net, (start, deals)
+            sync.close()
+
+    def test_query_in_shares_keeps_local_lots(self, mock_api):
+        sync, account = self.make_sync(mock_api, quantity=2, sync_threshold=1)
+        assert sync.list_positions(unit=Unit.Share)[0].quantity == 2000
+        sync.close()  # Waits for the background comparison.
+        assert sync._get_local_positions(account)[0].quantity == 2
+
+    @pytest.mark.parametrize("reload_each_time", [False, True])
+    def test_random_margin_and_short_deals(self, mock_api, reload_each_time):
+        """Margin and short lots, also when the server is asked in between.
+
+        Buying on margin and selling short on the same day offset each other, but
+        never touch what was held before. That needs a margin sell or a short cover.
+        """
+        margin, short = StockOrderCond.MarginTrading, StockOrderCond.ShortSelling
+        generator = random.Random(1228)
+        for _ in range(200):
+            yesterday = {
+                margin: generator.randint(0, 3),
+                short: generator.randint(0, 3),
+            }
+            old, new = dict(yesterday), {margin: 0, short: 0}
+            trades = []
+            sync, account = self.make_sync(mock_api)
+
+            def positions(**_kwargs):
+                result = []
+                for cond, side in ((margin, Action.Buy), (short, Action.Sell)):
+                    if old[cond] + new[cond]:
+                        position = Mock(spec=SjStockPosition)
+                        position.code, position.cond = "2330", cond
+                        position.direction = side
+                        position.quantity = old[cond] + new[cond]
+                        position.yd_quantity = yesterday[cond]
+                        result.append(position)
+                return result
+
+            mock_api.list_positions.side_effect = positions
+            mock_api.list_trades.side_effect = lambda: list(trades)
+            sync.sync_from_api()
+            for number in range(generator.randint(1, 10)):
+                cond = generator.choice([margin, short])
+                other = short if cond is margin else margin
+                opening = Action.Buy if cond is margin else Action.Sell
+                closing = Action.Sell if cond is margin else Action.Buy
+                quantity = generator.randint(1, 3)
+                if generator.random() < 0.6:
+                    action = opening
+                    offset = min(quantity, new[other])
+                    new[other] -= offset
+                    new[cond] += quantity - offset
+                elif old[cond] >= quantity:
+                    action = closing
+                    old[cond] -= quantity
+                else:
+                    continue
+                deal = SimpleNamespace(seq=str(number), quantity=quantity, ts=number)
+                order = SimpleNamespace(
+                    id=f"order-{number}",
+                    seqno=f"{number + 1:06}",
+                    ordno=f"A{number:04}",
+                    account=account,
+                    order_cond=cond,
+                    action=action,
+                    order_lot="Common",
+                    quantity=quantity,
+                )
+                status = SimpleNamespace(
+                    status=Status.Filled,
+                    deal_quantity=quantity,
+                    cancel_quantity=0,
+                    order_quantity=quantity,
+                    modified_price=0,
+                    deals=[deal],
+                )
+                trades.append(
+                    SimpleNamespace(
+                        order=order,
+                        status=status,
+                        contract=SimpleNamespace(code="2330"),
+                    )
+                )
+                self.deal(sync, account, action.value, quantity, cond.value)
+                if reload_each_time and generator.random() < 0.3:
+                    sync.sync_from_api()
+                local = {p.cond: p.quantity for p in sync.list_positions()}
+                expected = {c: old[c] + new[c] for c in (margin, short)}
+                assert local == {c: q for c, q in expected.items() if q}
+            sync.close()

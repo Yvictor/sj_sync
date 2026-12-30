@@ -200,6 +200,14 @@ recovers from this automatically, with nothing to configure:
   one ID. They are updated from reports only, because a query mixes them up.
 - Order IDs can be used again, even on the same day. A new order gets its own Trade
   when its order number, side or trading day shows that it is a different one.
+- `sync_from_api()` called inside your session event callback returns at once and
+  runs in the background after the callback returns. A second disconnection cannot be
+  noticed while the callback runs, so keep that callback short.
+- If a query gets no answer, `sync_from_api()` stops, keeps the local state and
+  finishes in the background. Automatic recovery first waits 5 seconds for an answer,
+  even when `timeout` is longer.
+- Requests that your own code sends while Shioaji is reconnecting can still freeze
+  Python. Wait for event 13 before you send any.
 - Create `PositionSync` while connected. A disconnection that began before cannot be
   detected, and querying then can freeze Python for up to a minute.
 - If deals arrive during every position query, a missed deal stays out of the local

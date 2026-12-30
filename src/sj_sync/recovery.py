@@ -3,8 +3,19 @@
 import atexit
 import threading
 import time
+from contextlib import contextmanager
 from enum import Enum
-from typing import Callable, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
+from typing import (
+    Callable,
+    Dict,
+    FrozenSet,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Set,
+    Tuple,
+)
 
 from loguru import logger
 
@@ -23,6 +34,7 @@ RETRY_SECONDS = (2.0, 5.0, 10.0, 30.0, 60.0)
 # Keeps many accounts below Shioaji's limit of 25 account queries per 5 seconds.
 SPACING_SECONDS = 0.25
 MAX_TRACKED_GAP = 1000
+CALLBACK_WAIT_SECONDS = 1.0
 # A running query ends within the default timeout of 5 seconds.
 EXIT_WAIT_SECONDS = 6.0
 
@@ -120,13 +132,19 @@ class RecoveryScheduler:
         self._generation = 0
         self._last_run = float("-inf")
         self._closed = False
+        self._callback_thread: Optional[int] = None
         self._thread: Optional[threading.Thread] = None
 
     @property
     def connected(self) -> bool:
         """Return whether requests may be sent."""
         with self._cond:
-            return self._connected and not self._closed
+            return self._ready() and not self._closed
+
+    def _ready(self) -> bool:
+        # A new disconnection cannot be seen while the user's callback occupies the
+        # thread that delivers session events.
+        return self._connected and self._callback_thread is None
 
     @property
     def generation(self) -> int:
@@ -156,6 +174,27 @@ class RecoveryScheduler:
                 self._all_accounts = True
                 self._start()
             self._cond.notify_all()
+
+    @contextmanager
+    def running_callback(self) -> Iterator[None]:
+        """Hold requests back while the user's session event callback runs."""
+        with self._cond:
+            previous = self._callback_thread
+            self._callback_thread = threading.get_ident()
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._callback_thread = previous
+                self._cond.notify_all()
+
+    def wait_for_callback(self) -> None:
+        """Give a session event callback on another thread a moment to finish."""
+        with self._cond:
+            if self._callback_thread != threading.get_ident():
+                self._cond.wait_for(
+                    lambda: self._callback_thread is None, CALLBACK_WAIT_SECONDS
+                )
 
     def request_all(self) -> None:
         """Ask for every account to be recovered once connected."""
@@ -226,7 +265,7 @@ class RecoveryScheduler:
         """Wait for a due request. Return None when closed."""
         with self._cond:
             while not self._closed:
-                if self._connected and self._all_accounts:
+                if self._ready() and self._all_accounts:
                     account_keys = self._accounts()
                     self._all_accounts = False
                     for account_key in account_keys:
@@ -235,7 +274,7 @@ class RecoveryScheduler:
                         request.attempts = 0
                         request.follow_up = True
                 timeout = None
-                if self._connected and self._requests:
+                if self._ready() and self._requests:
                     account_key, request = min(
                         self._requests.items(), key=lambda item: item[1].due
                     )

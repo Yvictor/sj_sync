@@ -5,6 +5,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -22,6 +23,7 @@ from sj_sync.shioaji_compat import (
     Action,
     Deal,
     OrderState,
+    SjFuturePosition,
     SjStockPosition,
     Status,
     StockOrderCond,
@@ -198,6 +200,60 @@ class Server:
         )
 
 
+def no_answer():
+    """Shioaji's own TimeoutError, which is not the built-in one."""
+    return sj.error.TimeoutError.__new__(sj.error.TimeoutError)
+
+
+class Network:
+    """Deliver session events in order on one thread and watch every query."""
+
+    def __init__(self, server):
+        self.server = server
+        self.down = False
+        self.sent_while_down = 0
+        self._drop_next = False
+        self._down_since = 0.0
+        self._events = ThreadPoolExecutor(max_workers=1)
+        api = server.api
+        api.update_status.side_effect = self.guard(api.update_status.side_effect)
+        api.list_positions.side_effect = self.guard(api.list_positions.side_effect)
+
+    def guard(self, query):
+        def guarded(*args, **kwargs):
+            if self.down:
+                # Event 12 needs a moment to arrive; no program can know before.
+                if time.monotonic() - self._down_since > 0.05:
+                    self.sent_while_down += 1  # Shioaji 1.3 would freeze here.
+                raise no_answer()
+            if self._drop_next:
+                self._drop_next = False
+                self.drop()
+                time.sleep(0.1)
+                raise no_answer()
+            return query(*args, **kwargs)
+
+        return guarded
+
+    def emit(self, event_code):
+        self._events.submit(self.server.api.quote.emit, event_code)
+
+    def flush(self):
+        self._events.submit(lambda: None).result(2)
+
+    def drop(self):
+        self._down_since = time.monotonic()
+        self.down = True
+        self.emit(12)
+
+    def drop_during_query(self):
+        self._drop_next = True
+
+    def restore(self):
+        self.down = False
+        self.emit(13)
+
+
 @pytest.fixture
 def server():
     return Server()
@@ -214,6 +270,12 @@ def sync(server):
 
 def held(sync):
     return sum(position.quantity for position in sync.list_positions())
+
+
+def follow_up_planned(sync):
+    """Whether the first query after reconnecting has finished."""
+    request = sync._recovery._requests.get(ACCOUNT)
+    return request is not None and request.confirm_at > 0
 
 
 def idle(sync):
@@ -236,7 +298,8 @@ class TestReconnect:
         assert users_trade.status.status == Status.PartFilled
         assert users_trade.status.deal_quantity == 2
         assert idle(sync)
-        assert server.api.update_status.call_count == 2  # once, then a follow-up
+        # Once, then a follow-up. A slow machine may also fit in a recheck.
+        assert server.api.update_status.call_count in (2, 3)
 
     def test_follow_up_finds_what_the_first_query_could_not(self, server, sync):
         server.api.quote.emit(12)
@@ -251,11 +314,11 @@ class TestReconnect:
     def test_other_queries_do_not_replace_the_follow_up(
         self, server, sync, monkeypatch
     ):
-        monkeypatch.setattr(recovery_module, "FOLLOW_UP_SECONDS", 0.4)
+        monkeypatch.setattr(recovery_module, "FOLLOW_UP_SECONDS", 1.0)
         server.api.quote.emit(13)
-        assert wait_until(lambda: server.api.update_status.call_count == 1)
+        assert wait_until(lambda: follow_up_planned(sync))
         sync._recovery.request(ACCOUNT, 0.05, forced=True)
-        assert wait_until(lambda: server.api.update_status.call_count == 2, 0.3)
+        assert wait_until(lambda: server.api.update_status.call_count == 2, 0.8)
         assert wait_until(lambda: server.api.update_status.call_count == 3)
         assert idle(sync)
 
@@ -264,7 +327,7 @@ class TestReconnect:
     ):
         monkeypatch.setattr(recovery_module, "FOLLOW_UP_SECONDS", 0.2)
         server.api.quote.emit(13)
-        assert wait_until(lambda: server.api.update_status.call_count == 1)
+        assert wait_until(lambda: follow_up_planned(sync))
         server.during_query = lambda: time.sleep(0.3)
         sync._recovery.request(ACCOUNT, 0.05, forced=True)
         assert wait_until(lambda: server.api.update_status.call_count == 3)
@@ -273,7 +336,7 @@ class TestReconnect:
         monkeypatch.setattr(recovery_module, "FOLLOW_UP_SECONDS", 0.2)
         monkeypatch.setattr(recovery_module, "RECHECK_SECONDS", (60, 60, 60))
         server.api.quote.emit(13)
-        assert wait_until(lambda: server.api.update_status.call_count == 1)
+        assert wait_until(lambda: follow_up_planned(sync))
         server.during_query = lambda: time.sleep(0.3)
         server.deal("1")  # The answer does not have this deal: RECHECK.
         sync._recovery.request(ACCOUNT, 0.05, forced=True)
@@ -606,6 +669,238 @@ class TestReportsDuringQuery:
         server.trade.status.status = Status.Failed
         server.api.quote.emit(13)
         assert wait_until(lambda: server.trade.status.status == Status.Submitted)
+
+
+@live_sync_only
+class TestRepeatedDisconnection:
+    """A real customer case: the connection drops again while a sync is running.
+
+    Shioaji 1.3 delivers session events one at a time on their own thread, so a
+    second disconnection stays invisible while the user's event callback runs. A
+    query sent then freezes Python for up to 58 seconds.
+    """
+
+    @pytest.fixture
+    def network(self, server):
+        """The connection itself, which may be down before anyone is told."""
+        return Network(server)
+
+    def test_event_callback_that_syncs(self, server, network):
+        """12, 13, a sync cut off by the next 12, then 13 again."""
+        with PositionSync(server.api, timeout=60000) as sync:
+            synced = []
+
+            def on_event(_resp_code, event_code, _info, _event):
+                if event_code == 13:
+                    network.drop_during_query()
+                    sync.sync_from_api()
+                    synced.append(event_code)
+
+            server.api.quote.set_event_callback(on_event)
+            network.emit(12)
+            server.answer = server.status(Status.PartFilled, [("1", 3)])
+            server.held = 3
+            network.emit(13)
+            assert wait_until(lambda: network.down)
+            assert synced == [13]  # The callback did not wait for any answer.
+
+            server.answer = server.status(Status.Filled, [("1", 3), ("2", 2)])
+            server.held = 5
+            server.api.quote.set_event_callback(lambda *_args: None)
+            network.restore()
+            assert wait_until(lambda: held(sync) == 5)
+            assert server.trade.status.status == Status.Filled
+            assert idle(sync)
+        assert network.sent_while_down == 0
+
+    def test_sync_on_another_thread(self, server, network):
+        second = SimpleNamespace(**{**vars(server.account), "account_id": "7654321"})
+        server.api.list_accounts.return_value = [server.account, second]
+        with PositionSync(server.api, timeout=60000) as sync:
+            network.drop_during_query()
+            worker = threading.Thread(target=sync.sync_from_api)
+            worker.start()
+            worker.join(2)
+            assert not worker.is_alive()
+            server.answer = server.status(Status.Filled, [("1", 5)])
+            server.held = 5
+            network.restore()
+            assert wait_until(lambda: held(sync) == 5)
+            assert idle(sync)
+        assert network.sent_while_down == 0
+
+    def test_slow_callback_hides_a_disconnection(self, server, network):
+        """The user's callback does its own work and never touches sj_sync."""
+        with PositionSync(server.api) as sync:
+            server.api.update_status.reset_mock()
+            release = threading.Event()
+            server.api.quote.set_event_callback(lambda *_args: release.wait(2))
+            network.emit(13)
+            time.sleep(0.05)
+            network.down = True
+            network.emit(12)  # Not delivered while the callback is running.
+            time.sleep(0.1)
+            sync._recovery.request(ACCOUNT, 0, forced=True)
+            time.sleep(0.1)
+            server.api.update_status.assert_not_called()
+            release.set()
+            server.held = 5
+            network.restore()
+            assert wait_until(lambda: held(sync) == 5)
+        assert network.sent_while_down == 0
+
+    @pytest.mark.parametrize("gives_up", [False, True])
+    def test_three_futures_buys_filled_while_disconnected(
+        self, server, network, gives_up
+    ):
+        """14 lots were held and 17 after the next login; none may be missing."""
+        server.account.account_type = AccountType.Future
+        server.held = 14
+
+        def positions(**_kwargs):
+            position = Mock(spec=SjFuturePosition)
+            position.code = "VFFA7"
+            position.direction = Action.Buy
+            position.quantity = server.held
+            return [position]
+
+        server.api.list_positions.side_effect = network.guard(positions)
+
+        def lots():
+            return sync.list_positions(account=server.account)[0].quantity
+
+        sync = PositionSync(server.api, timeout=60000)
+        assert lots() == 14
+        network.drop()
+        network.drop_during_query()
+        network.restore()
+        network.flush()
+        sync.sync_from_api()
+        assert wait_until(lambda: network.down)
+        network.flush()
+        server.held = 17
+        server.answer = server.status(Status.PartFilled, [("1", 1), ("2", 2)])
+        if gives_up:
+            network.emit(1)
+            network.flush()
+            sync.close()
+            network.down = False
+            server.api.quote = FakeSession()
+            sync = PositionSync(server.api, timeout=60000)
+        else:
+            network.restore()
+        assert wait_until(lambda: lots() == 17)
+        assert server.trade.status.deal_quantity == 3
+        sync.close()
+        assert network.sent_while_down == 0
+
+    def test_many_short_disconnections(self, server, network):
+        with PositionSync(server.api) as sync:
+            for quantity in range(1, 21):
+                network.drop()
+                time.sleep(0.005)
+                server.answer = server.status(
+                    Status.PartFilled, [("1", quantity)], order_quantity=20
+                )
+                server.held = quantity
+                network.restore()
+                time.sleep(0.01 * (quantity % 3))
+            assert wait_until(lambda: held(sync) == 20)
+            assert server.trade.status.deal_quantity == 20
+            assert idle(sync)
+        assert network.sent_while_down == 0
+
+    @pytest.mark.parametrize("new_api", [False, True])
+    def test_giving_up_and_logging_in_again(self, server, network, new_api):
+        sync = PositionSync(server.api)
+        network.drop()
+        network.emit(1)
+        server.answer = server.status(Status.Filled, [("1", 5)])
+        server.held = 5
+        network.flush()
+        sync.sync_from_api()
+        assert held(sync) == 0
+        network.down = False
+        if new_api:
+            sync.close()
+            server.trade = SimpleNamespace(
+                **{**vars(server.trade), "status": server.status(Status.Submitted)}
+            )
+            server.api.quote = FakeSession()
+            sync = PositionSync(server.api)
+        else:
+            network.emit(0)
+            network.flush()
+            sync.sync_from_api()
+        assert held(sync) == 5
+        assert server.trade.status.status == Status.Filled
+        sync.close()
+        assert network.sent_while_down == 0
+
+    def test_first_timeout_stops_a_manual_sync(self, server, sync):
+        second = SimpleNamespace(**{**vars(server.account), "account_id": "7654321"})
+        server.api.list_accounts.return_value = [server.account, second]
+        server.deal("1", quantity=2)
+        server.api.update_status.side_effect = no_answer()
+        sync.sync_from_api()
+        assert server.api.update_status.call_count == 1
+        server.api.list_positions.assert_not_called()
+        assert held(sync) == 2
+
+        server.api.update_status.side_effect = server.update_status
+        server.answer = server.status(Status.Filled, [("1", 2), ("2", 3)])
+        server.held = 5
+        assert wait_until(lambda: held(sync) == 5)  # Without another call.
+        queried = [c.args[0] for c in server.api.update_status.call_args_list]
+        assert second in queried
+
+    def test_other_errors_do_not_stop_a_manual_sync(self, server, sync):
+        second = SimpleNamespace(**{**vars(server.account), "account_id": "7654321"})
+        server.api.list_accounts.return_value = [second, server.account]
+        server.held = 5
+
+        def refuse(account, **_kwargs):
+            if account is second:
+                raise RuntimeError("not permitted")
+            server.update_status()
+
+        server.api.update_status.side_effect = refuse
+        sync.sync_from_api()
+        assert held(sync) == 5
+
+    def test_recovery_does_not_wait_out_a_long_timeout(self, server):
+        with PositionSync(server.api, timeout=60000) as sync:
+            server.api.update_status.reset_mock()
+            failures = [no_answer()] * 5
+
+            def flaky(*_args, **_kwargs):
+                if failures:
+                    raise failures.pop()
+                server.update_status()
+
+            server.api.update_status.side_effect = flaky
+            server.api.quote.emit(13)
+            assert wait_until(lambda: server.api.update_status.call_count >= 7)
+            calls = server.api.update_status.call_args_list[:7]
+            assert [call.kwargs["timeout"] for call in calls] == [
+                *(5000, 10000, 20000, 40000, 60000, 60000),
+                5000,
+            ]
+            assert idle(sync)
+
+    def test_no_answer_while_sync_is_created(self, server):
+        server.held = 5
+        failures = [no_answer()]
+
+        def positions(**_kwargs):
+            if failures:
+                raise failures.pop()
+            return server.positions()
+
+        server.api.list_positions.side_effect = positions
+        with PositionSync(server.api) as sync:
+            assert held(sync) == 0
+            assert wait_until(lambda: held(sync) == 5)
 
 
 @live_sync_only

@@ -89,6 +89,8 @@ UNEXPLAINED_SECONDS = 60.0
 # A position answer that contradicts the reports needs this long without deals.
 POSITION_SETTLE_SECONDS = 10.0
 MAX_SYNC_ATTEMPTS = 3
+# How long automatic recovery waits for an answer at first; doubled on failure.
+FIRST_TIMEOUT_MS = 5000
 # A gap is closed after this many further answers.
 GAP_CONFIRMATIONS = 2
 
@@ -184,6 +186,8 @@ class PositionSync:
         # Accounts whose last position answer may lack deals that Trades have.
         self._suspect_positions: Set[str] = set()
         self._recovery_available = True
+        self._recovery_failures: Dict[str, int] = {}
+        self._timeouts = 0  # Queries that got no answer.
         self._trade_aliases: Dict[Tuple[str, str], List[Trade]] = {}
         self._report_sequences = ReportSequenceTracker()
         self._recovery = RecoveryScheduler(
@@ -422,6 +426,9 @@ class PositionSync:
                     self.api.update_status(account, timeout=self.timeout)
             except Exception as e:
                 logger.warning(f"Failed to reconcile Trade status: {e}")
+                self._recovery.request(
+                    self._get_account_key(account), POSITION_QUIET_SECONDS, True
+                )
         self._refresh_trade_references()
         self._loading = False
         self._replay_reports()
@@ -823,11 +830,13 @@ class PositionSync:
         def observe_event(
             resp_code: int, event_code: int, info: str, event: str
         ) -> None:
-            try:
-                self._recovery.on_session_event(event_code)
-            except Exception as e:
-                logger.error(f"Failed to observe session event: {e}")
-            original(resp_code, event_code, info, event)
+            # Enter first, or a query could start just before the user's callback.
+            with self._recovery.running_callback():
+                try:
+                    self._recovery.on_session_event(event_code)
+                except Exception as e:
+                    logger.error(f"Failed to observe session event: {e}")
+                original(resp_code, event_code, info, event)
 
         def restore() -> None:
             # Another PositionSync may have hooked on top; then stay in the chain.
@@ -897,7 +906,14 @@ class PositionSync:
         """
         return self._recovery.connected or not self._recovery_available
 
-    def _query_trades(self, account: Account) -> Optional[bool]:
+    def _note_failure(self, error: Exception) -> None:
+        """Count queries that got no answer. Shioaji has its own TimeoutError."""
+        if type(error).__name__ == "TimeoutError":
+            self._timeouts += 1
+
+    def _query_trades(
+        self, account: Account, timeout: Optional[int] = None
+    ) -> Optional[bool]:
         """Query an account and merge the answer with everything reported.
 
         Returns:
@@ -916,9 +932,10 @@ class PositionSync:
             # Nothing may come between this check and the request.
             if not self._may_query():
                 return None
-            self.api.update_status(account, timeout=self.timeout)
+            self.api.update_status(account, timeout=timeout or self.timeout)
             trades = self.api.list_trades()
         except Exception as e:
+            self._note_failure(e)
             logger.warning(f"Failed to query Trades for account {account_key}: {e}")
             self._restore_trades(versions)
             return None
@@ -966,11 +983,27 @@ class PositionSync:
                     self._write_trade(key, trade, ledger)
 
     def _recover_account(self, account_key: str, attempt: int) -> RecoveryResult:
+        """Recover one account, waiting longer after each failure.
+
+        A request that was cut off by a disconnection never gets an answer. With a
+        long user timeout that would keep the state stale long after reconnecting.
+        """
+        failures = self._recovery_failures.get(account_key, 0)
+        timeout = min(self.timeout, FIRST_TIMEOUT_MS * 2 ** min(failures, 10))
+        result = self._recover_once(account_key, attempt, timeout)
+        failed = result is RecoveryResult.RETRY
+        self._recovery_failures[account_key] = failures + 1 if failed else 0
+        return result
+
+    def _recover_once(
+        self, account_key: str, attempt: int, timeout: int
+    ) -> RecoveryResult:
         """Query one account and repair its Trades, then its positions.
 
         Args:
             account_key: Account to recover
             attempt: How many inconclusive answers came before
+            timeout: How long to wait for each answer, in milliseconds
         """
         account = self._recoverable_accounts().get(account_key)
         if account is None:
@@ -978,7 +1011,7 @@ class PositionSync:
         final = attempt >= MAX_ATTEMPTS
         missing = self._report_sequences.missing(account_key)
 
-        repeat = self._query_trades(account)
+        repeat = self._query_trades(account, timeout)
         if repeat is None:
             return RecoveryResult.RETRY
         with self._trade_lock:
@@ -987,7 +1020,7 @@ class PositionSync:
                 for key in (*self._deferred_deals, *self._pending_order_events)
             )
 
-        result = self._recover_positions(account, account_key, final)
+        result = self._recover_positions(account, account_key, final, timeout)
         if result in (RecoveryResult.RETRY, RecoveryResult.WAIT):
             return result
         # The server may lag, and nothing tells which report was skipped.
@@ -1006,7 +1039,11 @@ class PositionSync:
         return RecoveryResult.DONE
 
     def _recover_positions(
-        self, account: Account, account_key: str, final: bool
+        self,
+        account: Account,
+        account_key: str,
+        final: bool,
+        timeout: Optional[int] = None,
     ) -> RecoveryResult:
         """Repair local positions once the server's answer can be trusted."""
         now = time.monotonic()
@@ -1021,7 +1058,7 @@ class PositionSync:
 
         version = self._position_version(account_key)
         known = self._known_deals(account_key)
-        positions = self._query_positions(account, refresh_trades=False)
+        positions = self._query_positions(account, False, timeout)
         if positions is None:
             return RecoveryResult.RETRY
         with self._positions_lock:
@@ -1213,11 +1250,15 @@ class PositionSync:
         accounts = self.api.list_accounts()
 
         for account in accounts:
-            self._sync_account_positions(
+            synced = self._sync_account_positions(
                 account, refresh_trades=not self._live_trade_sync_enabled
             )
             if self._live_trade_sync_enabled:
                 self._watch_positions(account)
+                if not synced:
+                    self._recovery.request(
+                        self._get_account_key(account), POSITION_QUIET_SECONDS, True
+                    )
 
     def _watch_positions(self, account: Account) -> None:
         """Check positions again if a deal arrives that they may already include."""
@@ -1273,7 +1314,7 @@ class PositionSync:
         return False
 
     def _query_positions(
-        self, account: Account, refresh_trades: bool
+        self, account: Account, refresh_trades: bool, timeout: Optional[int] = None
     ) -> Optional[Positions]:
         """Query an account's positions. Return None if that failed."""
         try:
@@ -1281,9 +1322,10 @@ class PositionSync:
                 return None
             # Load positions for this account
             positions_pnl = self.api.list_positions(
-                account=account, unit=Unit.Common, timeout=self.timeout
+                account=account, unit=Unit.Common, timeout=timeout or self.timeout
             )
         except Exception as e:
+            self._note_failure(e)
             logger.warning(f"Failed to load positions for account {account}: {e}")
             return None
         return self._build_positions(account, positions_pnl, refresh_trades)
@@ -1602,23 +1644,37 @@ class PositionSync:
 
     def _sync_live_accounts(self, account: Optional[Account]) -> None:
         """Query Trades and positions now, or as soon as Shioaji reconnects."""
+        self._recovery.wait_for_callback()
         if self._recovery_available and not self._recovery.connected:
             logger.warning(
-                "Shioaji is not connected; syncing once it is. If it stopped "
-                "reconnecting, log in again."
+                "Syncing in the background once Shioaji is connected and the session "
+                "event callback has returned. If it stopped reconnecting, log in again."
             )
             self._recovery.request_all()
             return
         recoverable = self._recoverable_accounts()
         failed = set()
-        for acc in self.api.list_accounts() if account is None else [account]:
+        accounts = self.api.list_accounts() if account is None else [account]
+        for index, acc in enumerate(accounts):
             account_key = self._get_account_key(acc)
             again = False
+            timeouts = self._timeouts
             if account_key in recoverable:
                 repeat = self._query_trades(acc)
                 again = repeat is not False
                 if repeat is None:
                     failed.add(account_key)
+            if self._timeouts != timeouts:
+                # Probably cut off. Asking on would only block the caller longer.
+                logger.warning(
+                    "Shioaji did not answer; keeping local positions and syncing "
+                    "again in the background."
+                )
+                for rest in accounts[index:]:
+                    key = self._get_account_key(rest)
+                    failed.add(key)
+                    self._recovery.request(key, POSITION_QUIET_SECONDS, True)
+                break
             last_deal = self._last_deal_monotonic.get(account_key, float("-inf"))
             again |= not self._sync_account_positions(acc, refresh_trades=False)
             again |= time.monotonic() - last_deal < POSITION_SETTLE_SECONDS
@@ -1729,6 +1785,9 @@ class PositionSync:
 
         # Get local positions NOW before submitting to thread (to avoid race condition)
         local_positions = self._get_local_positions(account)
+
+        if unit != Unit.Common:
+            return result  # In shares, but local positions are in lots.
 
         # Submit background task to compare and sync
         self._executor.submit(
@@ -2321,15 +2380,18 @@ class PositionSync:
             del self._stock_positions[account_key][opposite_key]
             logger.info(f"{code} [{opposite_cond}] REMOVED (day trading closed)")
 
-        # IMPORTANT: Day trading can ONLY offset today's position, NOT yesterday's position
+        # IMPORTANT: Margin/short day trading can ONLY offset today's position, NOT yesterday's position
         # Yesterday's positions can only be closed by same-condition opposite trades:
         # - MarginTrading Buy can only be closed by MarginTrading Sell (資買 → 資賣)
         # - ShortSelling Sell can only be closed by ShortSelling Buy (券賣 → 券買)
         # Therefore, if there's remaining quantity after day trading offset,
         # it should create a NEW position, not offset yesterday's position.
-
-        # If still remaining, create new position
-        if remaining_qty > 0:
+        if remaining_qty > 0 and order_cond == opposite_cond:
+            # One cash sell may close today's shares and then yesterday's.
+            self._process_normal_trading(
+                account_key, code, action, remaining_qty, price, order_cond
+            )
+        elif remaining_qty > 0:
             self._create_or_update_position(
                 account_key, code, action, remaining_qty, price, order_cond
             )
@@ -2384,6 +2446,17 @@ class PositionSync:
                     if position.quantity == 0:
                         del self._stock_positions[account_key][key]
                         logger.info(f"{code} CLOSED [{order_cond}] -> REMOVED")
+
+                        if order_cond == StockOrderCond.Cash and quantity > offset_qty:
+                            # Selling more than was held starts a day-trade short.
+                            self._create_or_update_position(
+                                account_key,
+                                code,
+                                action,
+                                quantity - offset_qty,
+                                price,
+                                order_cond,
+                            )
 
     def _create_or_update_position(
         self,
