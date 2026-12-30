@@ -173,8 +173,14 @@ sj_sync 不會把組合單（combo）的委託／成交回報投影到 Trade；�
 - Shioaji 重連後，會對每個已簽署的證券與期貨帳戶查詢 `api.update_status()` 與
   `api.list_positions()`，約 5 秒後再查一次，並更新你手上原本的 Trade 物件。
 - 回報的 `event_id` 顯示前面有漏，或回報一直找不到對應的委託時，也會補查該帳戶。
-- 重連期間不送查詢；查詢失敗會拉長間隔重試。查詢都在背景 thread 執行。
+- 伺服器還沒顯示完整結果時，會在 5、10、30、60 秒後再查，之後停止；查詢失敗會
+  拉長間隔重試。
+- 重連期間不送查詢；這時 `list_positions()` 回傳本地部位，`sync_from_api()` 會等
+  連線恢復後才執行。
 - 同一筆成交或取消，查詢和回報都收到時只計算一次。
+- 查到的部位如果無法用已知成交解釋，要連續兩次結果相同才會取代本地部位。
+- 每個 `api` 只建立一個 `PositionSync`。Shioaji 只有一個 order callback，只有最後
+  建立的會收到回報。
 - 漏掉的回報**不會**補送到你的 order callback，只會補正 Trade 與部位。
 - 你自己的連線事件 callback 照常運作，不論在建立 `PositionSync` 之前或之後設定。
 - Shioaji 約 1 分鐘連不上就會停止重連，請重新登入後呼叫 `sync.sync_from_api()`。

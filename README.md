@@ -180,9 +180,15 @@ recovers from this automatically, with nothing to configure:
   seconds later. The Trade objects you already hold are updated.
 - The same recovery runs for an account when a report's `event_id` shows that
   earlier reports were skipped, or when a report's order stays unknown.
-- Nothing is queried while Shioaji is reconnecting. Failed queries are retried
-  with an increasing delay. Queries run in a background thread.
+- If the server does not show everything yet, it is asked again after 5, 10, 30 and
+  60 seconds, then no more. Failed queries are retried with an increasing delay.
+- Nothing is queried while Shioaji is reconnecting. `list_positions()` then returns
+  local positions, and `sync_from_api()` runs once the connection is back.
 - A deal or cancellation seen by both a query and a report is counted once.
+- A position answer that no known deal explains replaces the local position only
+  after the server gives the same answer twice.
+- Use one `PositionSync` per `api`. Shioaji has a single order callback, so only the
+  last one created receives reports.
 - Missed reports are **not** replayed to your order callback. Only Trade and
   position state is repaired.
 - Your own session event callback keeps working, whether it is set before or after

@@ -3,6 +3,7 @@
 from loguru import logger
 from typing import (
     Dict,
+    Iterable,
     List,
     Optional,
     Union,
@@ -10,7 +11,6 @@ from typing import (
     TypedDict,
     Literal,
     Callable,
-    NamedTuple,
     cast,
 )
 import datetime
@@ -40,6 +40,7 @@ from .shioaji_compat import (
     Trade,
     Unit,
 )
+from .ledger import TradeLedger, deal_seq, trade_deals
 from .models import StockPosition, FuturesPosition, AccountDict
 from .recovery import RecoveryResult, RecoveryScheduler, ReportSequenceTracker
 from .types import StockDeal, FuturesDeal
@@ -59,26 +60,22 @@ OrderDealCallback = Callable[[OrderState, Union[StockDeal, FuturesDeal, Dict]], 
 
 
 TERMINAL_STATUSES = {Status.Filled, Status.Cancelled, Status.Failed}
-STATUS_ORDER = {"PendingSubmit": 0, "PreSubmitted": 1, "Submitted": 2, "PartFilled": 3}
 
 # Let the usual late New report or place_order() return before querying.
 UNRESOLVED_REPORT_SECONDS = 3.0
 # Positions on the server can lag a deal, so do not overwrite right after one.
 POSITION_QUIET_SECONDS = 2.0
+# An account that keeps trading is queried anyway after this long.
+POSITION_WAIT_SECONDS = 10.0
 RECHECK_SECONDS = 1.0
+# Deals this soon after an unexplained position change may already be in it.
+UNEXPLAINED_SECONDS = 60.0
+MAX_SYNC_ATTEMPTS = 3
 
-
-class TradeState(NamedTuple):
-    """Trade state known from reports, kept while a query may overwrite it."""
-
-    status: Status
-    status_code: str
-    msg: str
-    modified_price: float
-    order_quantity: int
-    deal_quantity: int
-    cancel_quantity: int
-    deals: Tuple[Deal, ...]
+Deals = set[Tuple[str, str]]
+Positions = Union[
+    Dict[Tuple[str, StockOrderCond], StockPosition], Dict[str, FuturesPosition]
+]
 
 
 class StockInconsistency(TypedDict):
@@ -152,12 +149,17 @@ class PositionSync:
         self._positions_lock = threading.RLock()
         self._position_revisions: Dict[str, int] = {}
         self._last_deal_monotonic: Dict[str, float] = {}
-        # Deals already contained in the last position query of each account.
-        self._position_deals: Dict[str, set[Tuple[str, str]]] = {}
-        self._cancel_reported: Dict[Tuple[str, str], int] = {}
-        self._report_terminal: set[Tuple[str, str]] = set()
-        self._recovery_states: Dict[str, Dict[Tuple[str, str], TradeState]] = {}
-        self._recovery_touched: set[Tuple[str, str]] = set()
+        # Deals already contained in the local positions of each account.
+        self._position_deals: Dict[str, Deals] = {}
+        # An answer that no known deal explains, waiting to be confirmed.
+        self._unconfirmed_positions: Dict[str, Positions] = {}
+        self._unexplained_until: Dict[str, float] = {}
+        self._position_wait_since: Dict[str, float] = {}
+        # What is known about each order, and older objects a user may still hold.
+        self._ledgers: Dict[Tuple[str, str], TradeLedger] = {}
+        self._loading = True
+        self._trade_aliases: Dict[Tuple[str, str], List[Trade]] = {}
+        self._recovered_deals: Dict[str, int] = {}
         self._report_sequences = ReportSequenceTracker()
         self._recovery = RecoveryScheduler(
             self._recoverable_account_keys, self._needs_recovery, self._recover_account
@@ -176,6 +178,7 @@ class PositionSync:
         self.api.set_order_callback(self._internal_callback)
 
         if self._live_trade_sync_enabled:
+            self._install_event_hook()
             self._reconcile_trade_references()
         else:
             logger.warning(
@@ -186,8 +189,6 @@ class PositionSync:
 
         # Auto-load positions on init.
         self._initialize_positions()
-        if self._live_trade_sync_enabled:
-            self._install_event_hook()
 
     @staticmethod
     def _supports_live_trade_sync() -> bool:
@@ -206,63 +207,90 @@ class PositionSync:
             trades = self.api.list_trades()
             with self._trade_lock:
                 for trade in trades:
-                    self._trades[self._trade_key(trade)] = trade
+                    self._track_trade(self._trade_key(trade), trade)
         except Exception as e:
             logger.warning(f"Failed to load Trade references: {e}")
 
-    def _reconcile_trade_references(
-        self, account: Optional[Account] = None, clear_unresolved: bool = False
+    def _track_trade(self, key: Tuple[str, str], trade: Trade) -> None:
+        """Track a Trade, keeping objects the user already holds up to date."""
+        previous = self._trades.get(key)
+        self._trades[key] = trade
+        if key not in self._ledgers:
+            # Only the first load can contain cancels reported before this sync.
+            self._ledgers[key] = TradeLedger(trade, known_cancel=self._loading)
+        if previous is None or previous is trade:
+            return
+        aliases = self._trade_aliases.setdefault(key, [])
+        if not any(alias is previous for alias in aliases):
+            aliases.append(previous)
+        ledger = self._ledgers[key]
+        ledger.absorb(trade)
+        self._write_trade(key, trade, ledger, reported=False)
+
+    def _ledger(self, key: Tuple[str, str], trade: Trade) -> TradeLedger:
+        """Return the ledger of a tracked Trade, updated from its current state."""
+        ledger = self._ledgers.get(key)
+        if ledger is None:
+            ledger = self._ledgers[key] = TradeLedger(trade)
+        else:
+            ledger.absorb(trade)
+        return ledger
+
+    def _write_trade(
+        self, key: Tuple[str, str], trade: Trade, ledger: TradeLedger, reported: bool
     ) -> None:
-        """Refresh authoritative Trade state, then retain its Native references."""
+        """Write merged state to a Trade and every older object for its order."""
+        ledger.write(trade, reported)
+        for alias in self._trade_aliases.get(key, ()):
+            if alias is not trade:
+                alias.order = trade.order
+                alias.status = trade.status
+
+    def _reconcile_trade_references(self) -> None:
+        """Load authoritative Trade state, then retain its Native references."""
         try:
-            if account is None:
+            if self._recovery.connected:
                 self.api.update_status(timeout=self.timeout)
-            else:
-                self.api.update_status(account, timeout=self.timeout)
         except Exception as e:
             logger.warning(f"Failed to reconcile Trade status: {e}")
         self._refresh_trade_references()
+        self._loading = False
+        self._replay_reports()
+
+    def _replay_reports(self, account_key: Optional[str] = None) -> None:
+        """Apply retained reports whose Trade is known by now."""
         with self._trade_lock:
-            trade_keys = list(self._trades)
-        for trade_key in trade_keys:
-            self._replay_pending_order_events(trade_key)
-            self._replay_deferred_deals(trade_key)
-        if clear_unresolved:
-            account_key = (
-                self._get_account_key(account) if account is not None else None
-            )
+            keys = [k for k in self._trades if account_key in (None, k[0])]
+        for key in keys:
+            self._replay_pending_order_events(key)
+            self._replay_deferred_deals(key)
 
-            def in_scope(trade_key: Tuple[str, str]) -> bool:
-                return account_key is None or trade_key[0] == account_key
-
-            with self._trade_lock:
-                known_keys = set(self._trades)
-                unresolved = {
-                    key
-                    for key in self._pending_new_orders - known_keys
-                    if in_scope(key)
-                }
-                self._discarded_order_keys.update(unresolved)
-                self._pending_new_orders.difference_update(unresolved)
-                deferred_missing = {
-                    key
-                    for key in set(self._deferred_deals) - known_keys
-                    if in_scope(key)
-                }
-                for trade_key in deferred_missing:
-                    self._deferred_deals.pop(trade_key, None)
-                pending_missing = {
-                    key
-                    for key in set(self._pending_order_events) - known_keys
-                    if in_scope(key)
-                }
-                for trade_key in pending_missing:
-                    self._pending_order_events.pop(trade_key, None)
-            for _, order_id in unresolved | deferred_missing | pending_missing:
-                logger.warning(
-                    f"Discarded unresolved Trade reports for order {order_id} "
-                    "after reconciliation"
+    def _discard_unresolved(
+        self, account_key: Optional[str], keep: Iterable[str]
+    ) -> None:
+        """Drop reports that match no order even after a successful query."""
+        with self._trade_lock:
+            missing = {
+                key
+                for key in (
+                    *self._pending_new_orders,
+                    *self._deferred_deals,
+                    *self._pending_order_events,
                 )
+                if account_key in (None, key[0])
+                and key[0] not in keep
+                and key not in self._trades
+            }
+            self._discarded_order_keys.update(missing & self._pending_new_orders)
+            self._pending_new_orders.difference_update(missing)
+            for key in missing:
+                self._deferred_deals.pop(key, None)
+                self._pending_order_events.pop(key, None)
+        for _, order_id in missing:
+            logger.warning(
+                f"Discarded unresolved Trade reports for order {order_id} "
+                "after reconciliation"
+            )
 
     @staticmethod
     def _enum_value(value: object) -> str:
@@ -301,7 +329,7 @@ class PositionSync:
                 return False
             if event_key in self._seen_order_events:
                 return True
-            self._absorb_recovery_state(key, trade)
+            ledger = self._ledger(key, trade)
             self._seen_order_events.add(event_key)
 
             last_ts = self._last_order_event_ts.get(key, float("-inf"))
@@ -309,62 +337,57 @@ class PositionSync:
                 return True
             self._last_order_event_ts[key] = exchange_ts
 
-            current_status = trade.status.status
-            if op_type == "New" and current_status not in TERMINAL_STATUSES:
+            status = trade.status
+            if op_type == "New" and status.status not in TERMINAL_STATUSES:
                 if op_code != "00":
-                    trade.status.status = Status.Failed
-                    self._report_terminal.add(key)
-                elif current_status != Status.PartFilled:
-                    trade.status.status = Status.Submitted
+                    ledger.terminal = Status.Failed
+                elif status.status != Status.PartFilled:
+                    status.status = ledger.progress = Status.Submitted
             elif (
                 op_type == "Cancel"
                 and op_code == "00"
-                and current_status not in TERMINAL_STATUSES
+                and status.status not in TERMINAL_STATUSES
             ):
-                trade.status.status = Status.Cancelled
-                self._report_terminal.add(key)
+                ledger.cancel_all()
 
             for field in ("id", "seqno", "ordno", "custom_field"):
                 if field in order_data:
                     setattr(trade.order, field, order_data[field])
 
-            trade.status.status_code = op_code
-            trade.status.msg = str(operation.get("op_msg", ""))
+            fields = ledger.fields
+            fields["status_code"] = op_code
+            fields["msg"] = str(operation.get("op_msg", ""))
             if "id" in status_data:
-                trade.status.id = status_data["id"]
+                fields["id"] = status_data["id"]
             if exchange_ts and (op_code == "00" or op_type == "New"):
                 event_time = datetime.datetime.fromtimestamp(
                     exchange_ts,
                     tz=datetime.timezone(datetime.timedelta(hours=8)),
                 )
-                if op_type == "New" and trade.status.order_datetime is None:
-                    trade.status.order_datetime = event_time
-                trade.status.modified_time = event_time
-            if op_code == "00" and op_type in {"UpdateQty", "Cancel"}:
-                known = trade.status.cancel_quantity or 0
-                reported = self._cancel_reported.setdefault(key, known)
-                self._cancel_reported[key] = reported + (
-                    status_data.get("cancel_quantity", 0) or 0
-                )
-                trade.status.cancel_quantity = max(known, self._cancel_reported[key])
-                if known > reported:
-                    # A query already counted a cancel whose report was missed or
-                    # is this one. Only the server can tell which.
-                    self._recovery.request(key[0], RECHECK_SECONDS, forced=True)
-            if (
-                op_code == "00"
-                and op_type == "UpdatePrice"
-                and "modified_price" in status_data
-            ):
-                trade.status.modified_price = status_data["modified_price"]
+                if op_type == "New" and status.order_datetime is None:
+                    fields["order_datetime"] = event_time
+                fields["modified_time"] = event_time
+            ask_server = False
             if op_code == "00":
-                for field in (
-                    "order_quantity",
-                    "web_id",
+                if op_type in {"UpdateQty", "Cancel"}:
+                    ask_server = ledger.add_cancel(
+                        status_data.get("cancel_quantity", 0) or 0, exchange_ts
+                    )
+                if op_type == "UpdatePrice" and "modified_price" in status_data:
+                    fields["modified_price"] = status_data["modified_price"]
+                if "web_id" in status_data:
+                    fields["web_id"] = status_data["web_id"]
+                # For futures this is the reduced quantity unless the order is new.
+                security_type = data.get("contract", {}).get("security_type", "")
+                if "order_quantity" in status_data and (
+                    op_type == "New" or self._enum_value(security_type) == "STK"
                 ):
-                    if field in status_data:
-                        setattr(trade.status, field, status_data[field])
-            self._keep_recovery_state(key, trade)
+                    fields["order_quantity"] = status_data["order_quantity"]
+            ledger.touch()
+            self._write_trade(key, trade, ledger, reported=True)
+            if ask_server or (op_type == "Cancel" and ledger.incomplete(trade)):
+                # A query already counted this cancel, or something was missed.
+                self._recovery.request(key[0], RECHECK_SECONDS, forced=True)
         return True
 
     def _order_trade_key(self, data: Dict) -> Tuple[str, str]:
@@ -397,18 +420,18 @@ class PositionSync:
 
     def _replay_pending_order_events(self, trade_key: Tuple[str, str]) -> None:
         """Project retained Update/Cancel reports after a Local Trade appears."""
-        with self._trade_lock:
-            pending = list(self._pending_order_events.get(trade_key, {}).items())
-        for event_key, (state, data) in pending:
-            if self._project_order_event(data):
-                with self._trade_lock:
-                    events = self._pending_order_events.get(trade_key)
-                    if events is not None:
-                        events.pop(event_key, None)
-                        if not events:
-                            self._pending_order_events.pop(trade_key, None)
-                self._replay_deferred_deals(trade_key)
-                self._notify_user_callback(state, data)
+        while True:
+            with self._trade_lock:
+                events = self._pending_order_events.get(trade_key)
+                if not events or trade_key not in self._trades:
+                    return
+                # Taking the report out first lets only one thread notify the user.
+                state, data = events.pop(next(iter(events)))
+                if not events:
+                    self._pending_order_events.pop(trade_key, None)
+                self._project_order_event(data)
+            self._replay_deferred_deals(trade_key)
+            self._notify_user_callback(state, data)
 
     def _build_external_trade(self, state: OrderState, data: Dict) -> Trade:
         """Build a Native Trade for an order submitted by another client."""
@@ -528,7 +551,7 @@ class PositionSync:
             "account_id": str(data["account_id"]),
         }
         account_key = self._get_account_key(account)
-        return account_key, str(data["trade_id"]), str(data["exchange_seq"])
+        return account_key, str(data["trade_id"]), deal_seq(data["exchange_seq"])
 
     def _project_deal_event(self, data: Dict) -> bool:
         """Project a deal report into its Native Trade once."""
@@ -548,36 +571,21 @@ class PositionSync:
                 self._recovery.request(trade_key[0], UNRESOLVED_REPORT_SECONDS)
                 return False
 
-            self._absorb_recovery_state(trade_key, trade)
-            deals: List[Deal] = trade.status.deals or []
-            trade.status.deals = deals
-            if self._deal_already_counted(trade, deals, data):
-                self._finish_deal_projection(event_key)
-                return True
-            deals.append(
+            ledger = self._ledger(trade_key, trade)
+            ask_server = ledger.add_deal(
+                trade,
                 Deal(
                     seq=str(data["exchange_seq"]),
                     price=data["price"],
                     quantity=data["quantity"],
                     ts=data["ts"],
-                )
+                ),
             )
-            trade.status.deal_quantity += data["quantity"]
-            order_quantity = trade.status.order_quantity or trade.order.quantity
-            if trade.status.status not in {
-                Status.Filled,
-                Status.Cancelled,
-                Status.Failed,
-            }:
-                trade.status.status = (
-                    Status.Filled
-                    if trade.status.deal_quantity >= order_quantity
-                    else Status.PartFilled
-                )
-                if trade.status.status == Status.Filled:
-                    self._report_terminal.add(trade_key)
-            self._keep_recovery_state(trade_key, trade)
+            ledger.touch()
+            self._write_trade(trade_key, trade, ledger, reported=True)
             self._finish_deal_projection(event_key)
+            if ask_server:
+                self._recovery.request(trade_key[0], RECHECK_SECONDS, forced=True)
         return True
 
     def _finish_deal_projection(self, event_key: Tuple[str, str, str]) -> None:
@@ -589,31 +597,6 @@ class PositionSync:
             pending.pop(event_key, None)
             if not pending:
                 self._deferred_deals.pop(trade_key, None)
-
-    @staticmethod
-    def _deal_seq(value: object) -> str:
-        """Normalize a deal sequence; queries zero-pad what reports may not."""
-        text = str(value)
-        return text.lstrip("0") or "0" if text.isdigit() else text
-
-    def _deal_already_counted(
-        self, trade: Trade, deals: List[Deal], data: Dict
-    ) -> bool:
-        """Return whether a query has already added this deal to the Trade."""
-        seq = self._deal_seq(data["exchange_seq"])
-        if any(self._deal_seq(deal.seq) == seq for deal in deals):
-            return True
-        counted = trade.status.deal_quantity or 0
-        ordered = max(trade.status.order_quantity or 0, trade.order.quantity or 0)
-        if counted > sum(deal.quantity for deal in deals) or (
-            counted > 0 and counted + data["quantity"] > ordered
-        ):
-            # The quantity is there under an unknown sequence. Ask the server
-            # instead of risking a double count.
-            account_key = self._deal_event_key(data)[0]
-            self._recovery.request(account_key, RECHECK_SECONDS, forced=True)
-            return True
-        return False
 
     # ----- Missed-report recovery -----
 
@@ -664,7 +647,6 @@ class PositionSync:
             else:
                 account = data
             account_key = f"{account['broker_id']}{account['account_id']}"
-            self._recovery.on_session_alive()
             if self._report_sequences.observe(account_key, data.get("event_id")):
                 logger.warning(f"Missed reports detected for account {account_key}")
                 self._recovery.request(account_key, RECHECK_SECONDS)
@@ -693,169 +675,196 @@ class PositionSync:
                 for key in (*self._deferred_deals, *self._pending_order_events)
             )
 
-    @staticmethod
-    def _deals(trade: Trade) -> List[Deal]:
-        """Return the deals of a Trade, which Shioaji leaves as None at first."""
-        deals = trade.status.deals
-        return list(deals) if isinstance(deals, (list, tuple)) else []
-
-    @staticmethod
-    def _capture_state(trade: Trade) -> TradeState:
-        status = trade.status
-        return TradeState(
-            status=status.status,
-            status_code=status.status_code,
-            msg=status.msg,
-            modified_price=status.modified_price,
-            order_quantity=status.order_quantity,
-            deal_quantity=status.deal_quantity or 0,
-            cancel_quantity=status.cancel_quantity or 0,
-            deals=tuple(PositionSync._deals(trade)),
-        )
-
-    def _absorb_recovery_state(self, key: Tuple[str, str], trade: Trade) -> None:
-        """Merge the kept state before a report touches a queried Trade."""
-        state = self._recovery_states.get(key[0], {}).get(key)
-        if state is not None:
-            self._merge_state(key, trade, state)
-
-    def _keep_recovery_state(self, key: Tuple[str, str], trade: Trade) -> None:
-        """Keep a report's effect in case a running query overwrites it."""
-        states = self._recovery_states.get(key[0])
-        if states is not None:
-            states[key] = self._capture_state(trade)
-            self._recovery_touched.add(key)
-
-    def _merge_state(
-        self, key: Tuple[str, str], trade: Trade, state: TradeState
-    ) -> bool:
-        """Merge report state into a queried Trade without moving it backwards.
+    def _query_trades(self, account: Account) -> Optional[bool]:
+        """Query an account and merge the answer with everything reported.
 
         Returns:
-            Whether the two could not be fully matched and need another query.
+            None if the query failed, otherwise whether it should be repeated
+            because the server does not show everything that is already known.
         """
-        status = trade.status
-        queried = {self._deal_seq(deal.seq) for deal in self._deals(trade)}
-        reported = {self._deal_seq(deal.seq) for deal in state.deals}
-        queried_quantity = status.deal_quantity or 0
-        unmatched = False
-        if not reported <= queried:
-            unmatched = not queried <= reported or queried_quantity > (
-                state.deal_quantity
-            )
-            if state.deal_quantity > queried_quantity:
-                status.deals = list(state.deals)
-        status.deal_quantity = max(queried_quantity, state.deal_quantity)
-        status.cancel_quantity = max(status.cancel_quantity or 0, state.cancel_quantity)
+        account_key = self._get_account_key(account)
+        with self._trade_lock:
+            versions = {
+                key: self._ledger(key, trade).version
+                for key, trade in self._trades.items()
+                if key[0] == account_key
+            }
+        trades: List[Trade] = []
+        try:
+            # Nothing may come between this check and the request.
+            if not self._recovery.connected:
+                return None
+            self.api.update_status(account, timeout=self.timeout)
+            trades = self.api.list_trades()
+        except Exception as e:
+            logger.warning(f"Failed to query Trades for account {account_key}: {e}")
+            self._restore_trades(versions)
+            return None
 
-        if status.status not in TERMINAL_STATUSES:
-            if state.status in TERMINAL_STATUSES:
-                # A Failed that no report confirmed may be a lost response.
-                if key in self._report_terminal:
-                    status.status = state.status
-            elif STATUS_ORDER.get(self._enum_value(state.status), -1) > (
-                STATUS_ORDER.get(self._enum_value(status.status), -1)
-            ):
-                status.status = state.status
-        if key in self._recovery_touched:
-            status.status_code = state.status_code
-            status.msg = state.msg
-            status.modified_price = state.modified_price
-            status.order_quantity = state.order_quantity
-        return unmatched
+        repeat = False
+        with self._trade_lock:
+            for trade in trades:
+                key = self._trade_key(trade)
+                if key[0] != account_key:
+                    continue
+                ledger = self._ledgers.get(key)
+                if ledger is None:
+                    ledger = TradeLedger(trade, known_cancel=False)
+                    self._ledgers[key] = ledger
+                    new = len(ledger.deals)
+                else:
+                    version = versions.get(key, -1)
+                    repeat |= ledger.disagrees(trade) or version != ledger.version
+                    new = ledger.learn_answer(trade, version)
+                self._track_trade(key, trade)
+                self._write_trade(key, trade, ledger, reported=False)
+                repeat |= ledger.incomplete(trade)
+                self._recovered_deals[account_key] = (
+                    self._recovered_deals.get(account_key, 0) + new
+                )
+        self._replay_reports(account_key)
+        return repeat
 
-    def _recover_account(self, account_key: str) -> RecoveryResult:
-        """Query one account and repair its Trades, then its positions."""
+    def _restore_trades(self, keys: Iterable[Tuple[str, str]]) -> None:
+        """Undo what a failed query may have written to the user's Trades."""
+        with self._trade_lock:
+            for key in keys:
+                trade = self._trades[key]
+                self._write_trade(key, trade, self._ledger(key, trade), reported=False)
+
+    def _recover_account(self, account_key: str, final: bool) -> RecoveryResult:
+        """Query one account and repair its Trades, then its positions.
+
+        Args:
+            account_key: Account to recover
+            final: Whether no further attempt follows an inconclusive answer
+        """
         account = self._recoverable_accounts().get(account_key)
         if account is None:
             return RecoveryResult.DONE
         missing = self._report_sequences.missing(account_key)
 
-        with self._trade_lock:
-            states = {
-                key: self._capture_state(trade)
-                for key, trade in self._trades.items()
-                if key[0] == account_key
-            }
-            for key, state in states.items():
-                self._cancel_reported.setdefault(key, state.cancel_quantity)
-            self._recovery_states[account_key] = states
-        try:
-            if not self._recovery.connected:
-                return RecoveryResult.RETRY
-            self.api.update_status(account, timeout=self.timeout)
-            recheck = self._merge_queried_trades(account_key)
-        except Exception as e:
-            logger.warning(f"Failed to recover Trades for account {account_key}: {e}")
+        repeat = self._query_trades(account)
+        if repeat is None:
             return RecoveryResult.RETRY
-        finally:
-            with self._trade_lock:
-                self._recovery_states.pop(account_key, None)
-                self._recovery_touched = {
-                    key for key in self._recovery_touched if key[0] != account_key
-                }
-
+        # A gap is only closed once the server shows as many deals as were skipped.
+        skipped_deals = sum(kind in ("SD", "FD") for kind, _round, _seq in missing)
+        gap_open = skipped_deals > self._recovered_deals.get(account_key, 0)
         with self._trade_lock:
-            trade_keys = [key for key in self._trades if key[0] == account_key]
-        for key in trade_keys:
-            self._replay_pending_order_events(key)
-            self._replay_deferred_deals(key)
-
-        if not self._recover_positions(account, account_key):
-            return RecoveryResult.RETRY
-        self._report_sequences.resolve(account_key, missing)
-        logger.info(f"Recovered Trades and positions for account {account_key}")
-        return RecoveryResult.RECHECK if recheck else RecoveryResult.DONE
-
-    def _merge_queried_trades(self, account_key: str) -> bool:
-        """Merge query results with report state. Return whether to query again."""
-        recheck = False
-        trades = self.api.list_trades()
-        with self._trade_lock:
-            states = self._recovery_states[account_key]
-            for trade in trades:
-                key = self._trade_key(trade)
-                if key[0] != account_key:
-                    continue
-                state = states.get(key)
-                if state is None:
-                    self._cancel_reported.setdefault(key, 0)
-                else:
-                    recheck |= self._merge_state(key, trade, state)
-                previous = self._trades.get(key)
-                if previous is not None and previous is not trade:
-                    # Keep references the user already holds up to date.
-                    previous.order = trade.order
-                    previous.status = trade.status
-                self._trades[key] = trade
-            return recheck or any(
-                key[0] == account_key for key in self._recovery_touched
+            unresolved = any(
+                key[0] == account_key
+                for key in (*self._deferred_deals, *self._pending_order_events)
             )
 
-    def _recover_positions(self, account: Account, account_key: str) -> bool:
-        """Replace local positions unless a deal makes the answer unreliable."""
+        result = self._recover_positions(account, account_key, final)
+        if result in (RecoveryResult.RETRY, RecoveryResult.WAIT):
+            return result
+        repeat = repeat or gap_open or unresolved
+        if final or not gap_open:
+            self._report_sequences.resolve(account_key, missing)
+            self._recovered_deals.pop(account_key, None)
+        if not final and (repeat or result is RecoveryResult.RECHECK):
+            return RecoveryResult.RECHECK
+        if repeat:
+            logger.warning(
+                f"The server still does not show every report of account {account_key}"
+            )
+        else:
+            logger.info(f"Recovered Trades and positions for account {account_key}")
+        return RecoveryResult.DONE
+
+    def _recover_positions(
+        self, account: Account, account_key: str, final: bool
+    ) -> RecoveryResult:
+        """Repair local positions once the server's answer can be trusted."""
+        now = time.monotonic()
+        with self._positions_lock:
+            last_deal = self._last_deal_monotonic.get(account_key, float("-inf"))
+            waiting_since = self._position_wait_since.setdefault(account_key, now)
+        if (
+            now - last_deal < POSITION_QUIET_SECONDS
+            and now - waiting_since < POSITION_WAIT_SECONDS
+        ):
+            return RecoveryResult.WAIT
+
+        revision, generation = self._position_version(account_key)
+        known = self._known_deals(account_key)
+        positions = self._query_positions(account, refresh_trades=False)
+        if positions is None:
+            return RecoveryResult.RETRY
+        with self._positions_lock:
+            if (revision, generation) != self._position_version(account_key):
+                return RecoveryResult.WAIT
+            self._position_wait_since.pop(account_key, None)
+            missed = known - self._position_deals.get(account_key, set())
+            unconfirmed = self._unconfirmed_positions.pop(account_key, None)
+            if self._same_positions(account, positions):
+                # Local yesterday offsets are more precise than recalculated ones.
+                if missed and not final:
+                    return RecoveryResult.RECHECK
+                self._position_deals.setdefault(account_key, set()).update(known)
+                return RecoveryResult.DONE
+            if not missed and positions != unconfirmed and not final:
+                # Either side may be behind. Believe an answer given twice.
+                self._unconfirmed_positions[account_key] = positions
+                return RecoveryResult.RECHECK
+            self._replace_positions(account, positions, known)
+            if not missed:
+                self._unexplained_until[account_key] = now + UNEXPLAINED_SECONDS
+        return RecoveryResult.RECHECK
+
+    def _position_version(self, account_key: str) -> Tuple[int, int]:
+        """Return a value that changes when a running position query is outdated."""
         with self._positions_lock:
             revision = self._position_revisions.get(account_key, 0)
-            last_deal = self._last_deal_monotonic.get(account_key)
-        if (
-            last_deal is not None
-            and time.monotonic() - last_deal < POSITION_QUIET_SECONDS
-        ):
-            return False
-        if not self._recovery.connected:
-            return False
-        return self._sync_account_positions(
-            account, refresh_trades=False, expected_revision=revision
-        )
+        return revision, self._recovery.generation
 
-    def _known_deals(self, account_key: str) -> set[Tuple[str, str]]:
+    def _same_positions(self, account: Account, positions: Positions) -> bool:
+        """Return whether local positions already match, ignoring offsets."""
+
+        def summary(items: Positions) -> Dict:
+            return {
+                key: (p.direction, p.quantity, getattr(p, "yd_quantity", 0))
+                for key, p in items.items()
+            }
+
+        return summary(self._local_positions(account)) == summary(positions)
+
+    def _local_positions(self, account: Account) -> Positions:
+        account_key = self._get_account_key(account)
+        if account.account_type == AccountType.Stock:
+            return self._stock_positions.get(account_key, {})
+        return self._futures_positions.get(account_key, {})
+
+    def _replace_positions(
+        self, account: Account, positions: Positions, known_deals: Deals
+    ) -> None:
+        """Replace local positions with a query answer."""
+        if self._closed:
+            return
+        account_key = self._get_account_key(account)
+        with self._positions_lock:
+            if account.account_type == AccountType.Stock:
+                self._stock_positions[account_key] = cast(
+                    Dict[Tuple[str, StockOrderCond], StockPosition], positions
+                )
+            elif account.account_type == AccountType.Future:
+                self._futures_positions[account_key] = cast(
+                    Dict[str, FuturesPosition], positions
+                )
+            self._position_deals[account_key] = set(known_deals)
+            self._position_revisions[account_key] = (
+                self._position_revisions.get(account_key, 0) + 1
+            )
+
+    def _known_deals(self, account_key: str) -> Deals:
         """Return the deals currently contained in an account's Trades."""
         with self._trade_lock:
             return {
-                (key[1], self._deal_seq(deal.seq))
+                (key[1], deal_seq(deal.seq))
                 for key, trade in self._trades.items()
                 if key[0] == account_key
-                for deal in self._deals(trade)
+                for deal in trade_deals(trade)
             }
 
     def _replay_deferred_deals(self, trade_key: Tuple[str, str]) -> None:
@@ -870,11 +879,7 @@ class PositionSync:
         if not self._live_trade_sync_enabled:
             return list(self.api.list_trades())
         self._refresh_trade_references()
-        with self._trade_lock:
-            trade_keys = list(self._trades)
-        for trade_key in trade_keys:
-            self._replay_pending_order_events(trade_key)
-            self._replay_deferred_deals(trade_key)
+        self._replay_reports()
         with self._trade_lock:
             return list(self._trades.values())
 
@@ -886,8 +891,11 @@ class PositionSync:
             self._closed = True
             self._trade_sync_closed.set()
         thread_name = threading.current_thread().name
-        if self._restore_event_hook is not None:
-            self._restore_event_hook()
+        try:
+            if self._restore_event_hook is not None:
+                self._restore_event_hook()
+        except Exception as e:
+            logger.warning(f"Failed to stop observing session events: {e}")
         self._recovery.close()
         self._trade_executor.shutdown(
             wait=not thread_name.startswith("trade-sync"), cancel_futures=True
@@ -942,35 +950,60 @@ class PositionSync:
             )
 
     def _sync_account_positions(
-        self,
-        account: Account,
-        refresh_trades: bool = True,
-        expected_revision: Optional[int] = None,
+        self, account: Account, refresh_trades: bool = True
     ) -> bool:
         """Sync positions from API for a specific account.
 
         Args:
             account: Account to sync positions for
             refresh_trades: Whether to query order status for yd_offset
-            expected_revision: Discard the result if a deal has arrived since
 
         Returns:
             Whether local positions were replaced
         """
         account_key = self._get_account_key(account)
-        known_deals = (
-            self._known_deals(account_key) if self._live_trade_sync_enabled else set()
-        )
+        for _ in range(MAX_SYNC_ATTEMPTS):
+            version = self._position_version(account_key)
+            known_deals = (
+                self._known_deals(account_key)
+                if self._live_trade_sync_enabled
+                else set()
+            )
+            positions = self._query_positions(account, refresh_trades)
+            if positions is None:
+                return False
+            with self._positions_lock:
+                if (
+                    not self._live_trade_sync_enabled
+                    or version == self._position_version(account_key)
+                ):
+                    self._replace_positions(account, positions, known_deals)
+                    logger.info(f"Synced positions from API for account {account_key}")
+                    return True
+        # Deals kept arriving. Local positions include them; compare again later.
+        self._recovery.request(account_key, POSITION_QUIET_SECONDS, forced=True)
+        return False
 
+    def _query_positions(
+        self, account: Account, refresh_trades: bool
+    ) -> Optional[Positions]:
+        """Query an account's positions. Return None if that failed."""
         try:
+            if not self._recovery.connected:
+                return None
             # Load positions for this account
             positions_pnl = self.api.list_positions(
                 account=account, unit=Unit.Common, timeout=self.timeout
             )
         except Exception as e:
             logger.warning(f"Failed to load positions for account {account}: {e}")
-            return False
+            return None
+        return self._build_positions(account, positions_pnl, refresh_trades)
 
+    def _build_positions(
+        self, account: Account, positions_pnl: list, refresh_trades: bool
+    ) -> Positions:
+        """Convert queried positions to local ones, including yd offsets."""
         # Determine if this is stock or futures account based on account_type
         account_type = account.account_type
         stock_positions: Dict[Tuple[str, StockOrderCond], StockPosition] = {}
@@ -1007,19 +1040,8 @@ class PositionSync:
                         quantity=pnl.quantity,
                     )
 
-        with self._positions_lock:
-            if expected_revision is not None and (
-                expected_revision != self._position_revisions.get(account_key, 0)
-            ):
-                return False
-            if account_type == AccountType.Stock:
-                self._stock_positions[account_key] = stock_positions
-            elif account_type == AccountType.Future:
-                self._futures_positions[account_key] = futures_positions
-            self._position_deals[account_key] = known_deals
-
-        logger.info(f"Synced positions from API for account {account_key}")
-        return True
+            return futures_positions
+        return stock_positions
 
     def _load_and_sum_today_trades(
         self, account: Account, refresh_status: bool = True
@@ -1033,6 +1055,10 @@ class PositionSync:
             Dict mapping (code, cond, action) -> total quantity
         """
         try:
+            if self._live_trade_sync_enabled:
+                if refresh_status:
+                    self._query_trades(account)
+                return self._sum_yd_offsets(account)
             if refresh_status:
                 self.api.update_status(account)
             all_trades = self.api.list_trades()
@@ -1076,6 +1102,48 @@ class PositionSync:
         except Exception as e:
             logger.warning(f"Failed to load trades for yd_offset calculation: {e}")
             return {}
+
+    def _sum_yd_offsets(
+        self, account: Account
+    ) -> Dict[Tuple[str, StockOrderCond, Action], int]:
+        """Sum today's deals that closed yesterday's positions.
+
+        Like the live updates, cash deals first close what was opened today. Odd
+        lots are counted in shares, not lots, so they are left out.
+        """
+        rows = []
+        for trade in self.api.list_trades():
+            order = trade.order
+            if self._get_account_key(order.account) != self._get_account_key(account):
+                continue
+            lot = self._enum_value(getattr(order, "order_lot", ""))
+            quantity = trade.status.deal_quantity
+            if (
+                not hasattr(order, "order_cond")
+                or lot in ("Odd", "IntradayOdd")
+                or not isinstance(quantity, int)
+                or quantity <= 0
+            ):
+                continue
+            deals = [(deal.ts, deal.quantity) for deal in trade_deals(trade)]
+            sizes = [size for _ts, size in deals if isinstance(size, int)]
+            if len(sizes) != len(deals) or sum(sizes) != quantity:
+                deals = [(0.0, quantity)]
+            for ts, size in deals:
+                rows.append((ts, trade.contract.code, order, size))
+
+        opened: Dict[Tuple[str, Action], int] = {}
+        offsets: Dict[Tuple[str, StockOrderCond, Action], int] = {}
+        for _ts, code, order, size in sorted(rows, key=lambda row: row[0]):
+            action, cond = order.action, order.order_cond
+            closed = 0
+            if cond == StockOrderCond.Cash:
+                other = Action.Sell if action == Action.Buy else Action.Buy
+                closed = min(size, opened.get((code, other), 0))
+                opened[(code, action)] = opened.get((code, action), 0) + size
+            key = (code, cond, action)
+            offsets[key] = offsets.get(key, 0) + size - closed
+        return offsets
 
     def _calculate_yd_offset_for_position(
         self,
@@ -1224,21 +1292,36 @@ class PositionSync:
             >>> sync.sync_from_api(account=api.stock_account)
         """
         if self._live_trade_sync_enabled:
-            self._reconcile_trade_references(account, clear_unresolved=True)
-            self._recovery.on_session_alive()
+            self._sync_live_accounts(account)
+            return
 
-        if account is None:
-            # Sync all accounts
-            accounts = self.api.list_accounts()
-            for acc in accounts:
-                self._sync_account_positions(
-                    acc, refresh_trades=not self._live_trade_sync_enabled
-                )
-        else:
-            # Sync specific account
-            self._sync_account_positions(
-                account, refresh_trades=not self._live_trade_sync_enabled
-            )
+        for acc in self.api.list_accounts() if account is None else [account]:
+            self._sync_account_positions(acc)
+
+    def _sync_live_accounts(self, account: Optional[Account]) -> None:
+        """Query Trades and positions now, or as soon as Shioaji reconnects."""
+        if self._recovery.reconnecting:
+            logger.warning("Shioaji is reconnecting; syncing once it is connected")
+            self._recovery.request_all()
+            return
+        # After Shioaji gave up, calling this means that the user logged in again.
+        self._recovery.on_session_alive()
+        recoverable = self._recoverable_accounts()
+        failed = set()
+        for acc in self.api.list_accounts() if account is None else [account]:
+            account_key = self._get_account_key(acc)
+            if account_key in recoverable and self._query_trades(acc) is None:
+                failed.add(account_key)
+                self._recovery.request(account_key, RECHECK_SECONDS, forced=True)
+            if self._sync_account_positions(acc, refresh_trades=False):
+                with self._positions_lock:
+                    self._unexplained_until[account_key] = (
+                        time.monotonic() + UNEXPLAINED_SECONDS
+                    )
+        self._refresh_trade_references()
+        self._replay_reports()
+        only = None if account is None else self._get_account_key(account)
+        self._discard_unresolved(only, failed)
 
     def list_positions(
         self,
@@ -1277,6 +1360,10 @@ class PositionSync:
             logger.debug("In unstable period, using local positions")
             return self._get_local_positions(account)
 
+        if self._live_trade_sync_enabled and not self._recovery.connected:
+            logger.debug("Not connected, using local positions")
+            return self._get_local_positions(account)
+
         # Stable period: Query API and compare
         logger.debug("In stable period, querying API positions")
         return self._query_and_check_positions(account, unit, query_timeout)
@@ -1311,6 +1398,7 @@ class PositionSync:
         # Record last deal time before querying API
         account_key = self._get_account_key(query_account)
         last_deal_before_query = self._last_deal_time.get(account_key)
+        version = self._position_version(account_key)
 
         # Query API
         try:
@@ -1342,6 +1430,7 @@ class PositionSync:
             query_account,
             api_positions_pnl,
             local_positions,
+            version,
         )
 
         return result
@@ -1351,6 +1440,7 @@ class PositionSync:
         query_account: Account,
         api_positions_pnl: list,
         local_positions: Union[List[StockPosition], List[FuturesPosition]],
+        version: Optional[Tuple[int, int]] = None,
     ) -> None:
         """Background thread to compare and sync positions.
 
@@ -1358,8 +1448,13 @@ class PositionSync:
             query_account: The account that was queried
             api_positions_pnl: API positions result
             local_positions: Local positions snapshot (captured before thread execution)
+            version: Position version before the query, to discard outdated answers
         """
         try:
+            account_key = self._get_account_key(query_account)
+            if self._live_trade_sync_enabled and version is not None:
+                self._replace_if_current(query_account, api_positions_pnl, version)
+                return
             if query_account.account_type == AccountType.Stock:
                 stock_local = [
                     p for p in local_positions if isinstance(p, StockPosition)
@@ -1369,11 +1464,23 @@ class PositionSync:
                 )
             else:
                 # For futures, just update local directly from API
-                self._update_local_from_api_futures(
-                    self._get_account_key(query_account), api_positions_pnl
-                )
+                self._update_local_from_api_futures(account_key, api_positions_pnl)
         except Exception as e:
             logger.error(f"Error in background position sync: {e}")
+
+    def _replace_if_current(
+        self, account: Account, api_positions_pnl: list, version: Tuple[int, int]
+    ) -> None:
+        """Apply a smart-sync answer unless a deal or another query came later."""
+        account_key = self._get_account_key(account)
+        known_deals = self._known_deals(account_key)
+        positions = self._build_positions(account, api_positions_pnl, False)
+        with self._positions_lock:
+            if version != self._position_version(account_key):
+                logger.info("Positions changed since the API query; keeping local ones")
+            elif not self._same_positions(account, positions):
+                logger.warning(f"Local positions of {account_key} differed from API")
+                self._replace_positions(account, positions, known_deals)
 
     def _convert_api_positions(
         self, api_positions, account: Account
@@ -1653,7 +1760,7 @@ class PositionSync:
                 return
         elif not is_combo and state in (OrderState.StockDeal, OrderState.FuturesDeal):
             deal_data = event_data
-            if "trade_id" in deal_data and "exchange_seq" in deal_data:
+            if self._has_deal_identity(deal_data):
                 event_key = self._deal_event_key(deal_data)
                 with self._trade_lock:
                     apply_position = event_key not in self._seen_deal_events
@@ -1667,21 +1774,31 @@ class PositionSync:
         # Then call user callback if registered.
         self._notify_user_callback(state, data)
 
+    @staticmethod
+    def _has_deal_identity(data: Dict) -> bool:
+        """Return whether a deal report can be told apart from others."""
+        return "trade_id" in data and "exchange_seq" in data
+
     def _apply_deal_to_positions(self, state: OrderState, data: Dict) -> None:
         """Apply a deal unless the last position query already contained it."""
         if state not in (OrderState.StockDeal, OrderState.FuturesDeal):
             return
         with self._positions_lock:
-            if self._live_trade_sync_enabled and "exchange_seq" in data:
+            if self._live_trade_sync_enabled and self._has_deal_identity(data):
                 account_key = f"{data['broker_id']}{data['account_id']}"
-                deal = (str(data["trade_id"]), self._deal_seq(data["exchange_seq"]))
+                deal = (str(data["trade_id"]), deal_seq(data["exchange_seq"]))
                 if deal in self._position_deals.get(account_key, set()):
                     self._recovery.request(account_key, RECHECK_SECONDS, forced=True)
                     return
                 self._position_revisions[account_key] = (
                     self._position_revisions.get(account_key, 0) + 1
                 )
-                self._last_deal_monotonic[account_key] = time.monotonic()
+                now = self._last_deal_monotonic[account_key] = time.monotonic()
+                self._position_deals.setdefault(account_key, set()).add(deal)
+                if now < self._unexplained_until.get(account_key, 0.0):
+                    self._recovery.request(
+                        account_key, POSITION_QUIET_SECONDS, forced=True
+                    )
             self.on_order_deal_event(state, cast(StockDeal, data))
 
     def set_order_callback(self, callback: OrderDealCallback) -> None:
