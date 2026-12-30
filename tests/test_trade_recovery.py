@@ -267,9 +267,63 @@ class TestReconnect:
         server.api.quote.emit(13)
         assert wait_until(lambda: users_trade.status.status == Status.Filled)
 
+    def test_connection_lost_again_before_positions_are_queried(self, server, sync):
+        server.answer = server.status(Status.Filled, [("1", 5)])
+        server.held = 5
+        server.during_query = lambda: server.api.quote.emit(12)
+        server.api.quote.emit(13)
+        assert wait_until(lambda: server.trade.status.status == Status.Filled)
+        time.sleep(0.1)
+        server.api.list_positions.assert_not_called()
+
+        server.during_query = lambda: None
+        server.api.quote.emit(13)
+        assert wait_until(lambda: held(sync) == 5)
+
+    def test_report_after_a_new_login_resumes_recovery(self, server, sync):
+        server.deal("1", event_seq=1)
+        server.api.quote.emit(1)
+        server.answer = server.status(Status.PartFilled, [("1", 1), ("2", 1), ("3", 1)])
+        server.held = 3
+        server.deal("3", event_seq=3)
+        assert wait_until(lambda: held(sync) == 3)
+
+    def test_unknown_account_is_ignored(self, server, sync):
+        sync._recovery.request("other", 0, forced=True)
+        assert idle(sync)
+        server.api.update_status.assert_not_called()
+
 
 @live_sync_only
 class TestEventCallback:
+    def test_gap_recovery_works_without_session_events(self, server):
+        server.api.quote = None
+        with PositionSync(server.api) as sync:
+            server.deal("1", event_seq=1)
+            server.answer = server.status(Status.PartFilled, [("1", 1), ("2", 4)])
+            server.held = 5
+            server.deal("9", event_seq=3)
+            assert wait_until(lambda: held(sync) == 5)
+
+    def test_failing_registration_does_not_break_creation(self, server):
+        server.api.quote.set_event_callback = Mock(side_effect=RuntimeError("closed"))
+        with PositionSync(server.api) as sync:
+            assert sync.list_trades() == [server.trade]
+
+    def test_user_callback_still_runs_if_observing_fails(self, server, sync):
+        seen = []
+        server.api.quote.set_event_callback(lambda *args: seen.append(args[1]))
+        sync._recovery.on_session_event = Mock(side_effect=RuntimeError("bug"))
+        server.api.quote.emit(13)
+        assert seen == [13]
+
+    def test_malformed_report_still_reaches_the_user(self, server, sync):
+        seen = []
+        sync.set_order_callback(lambda state, data: seen.append(data))
+        sync._observe_report(OrderState.StockOrder, {})
+        server.deal("1", event_seq="not-a-number")
+        assert len(seen) == 1
+
     def test_user_callback_works_before_and_after_sync_is_created(self, server):
         before, after = [], []
         server.api.quote.set_event_callback(lambda *args: before.append(args[1]))
@@ -414,6 +468,26 @@ class TestReportsDuringQuery:
         assert status.status == Status.Cancelled
         assert [deal.seq for deal in status.deals] == ["1"]
 
+    def test_query_and_reports_each_missing_a_deal_converge(self, server, sync):
+        server.deal("2", quantity=2)
+        server.held = 5
+        answers = [
+            server.status(Status.PartFilled, [("1", 3)]),
+            server.status(Status.Filled, [("1", 3), ("2", 2)]),
+        ]
+        quantities = []
+
+        def update_status(*_args, **_kwargs):
+            quantities.append(server.trade.status.deal_quantity)
+            server.answer = answers[min(len(quantities), 2) - 1]
+            server.update_status()
+
+        server.api.update_status.side_effect = update_status
+        server.api.quote.emit(13)
+        assert wait_until(lambda: server.trade.status.status == Status.Filled)
+        assert quantities[:2] == [2, 3]  # never the sum of unrelated answers
+        assert server.trade.status.deal_quantity == 5
+
     def test_deal_arriving_while_querying_is_kept(self, server, sync):
         def deal_once():
             server.during_query = lambda: None
@@ -512,6 +586,22 @@ class TestRecoveryScheduler:
         scheduler.on_session_event(13)
         assert done.wait(1)
         scheduler.close()
+
+    def test_unexpected_error_is_retried(self):
+        answers = [RuntimeError("bug"), RecoveryResult.DONE]
+
+        def recover(_account):
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        scheduler = RecoveryScheduler(lambda: ["a"], lambda _account: True, recover)
+        scheduler.request("a", 0, forced=True)
+        assert wait_until(lambda: not answers and not scheduler._requests)
+        scheduler.close()
+        scheduler.request("a", 0, forced=True)
+        assert not scheduler._requests
 
     def test_rechecks_are_bounded(self):
         calls = []
