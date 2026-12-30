@@ -1389,6 +1389,19 @@ class PositionSync:
             )
         return {kind[0] for kind, _quantity in listed.items() ^ known.items()}
 
+    def _note_unexplained(self, account: Account, positions: Positions) -> None:
+        """Remember the books of an answer that today's Trades do not explain yet."""
+        if account.account_type != AccountType.Stock:
+            return
+        account_key = self._get_account_key(account)
+        answer = cast(Dict[Tuple[str, StockOrderCond], StockPosition], positions)
+        today = self._today(account_key)
+        self._stale_offsets.setdefault(account_key, set()).update(
+            book
+            for book in {self._book(position) for position in answer.values()}
+            if not self._adds_up(book, answer, today)
+        )
+
     def _dealt(self, account_key: str, trades: Iterable[Trade]) -> Dict[Tuple, int]:
         """Return today's filled quantity of an account by book, side and condition."""
         total: Dict[Tuple, int] = {}
@@ -1438,6 +1451,8 @@ class PositionSync:
             self._position_deals.setdefault(account_key, set()).update(covered)
             return covered
         books = {*missed_deals, *self._stale_offsets.get(account_key, set())}
+        # The Trades may tell more by now than when these offsets were calculated.
+        books |= self._other_offsets(account, positions)
         books -= changed
         if not books:
             return set()
@@ -1446,14 +1461,7 @@ class PositionSync:
             return set()
         answer = cast(Dict[Tuple[str, StockOrderCond], StockPosition], positions)
         held = {self._book(position) for position in answer.values()}
-        today: Dict[Tuple[str, StockOrderCond, Action], int] = {}
-        with self._trade_lock:
-            tracked = [t for key, t in self._trades.items() if key[0] == account_key]
-            for trade in [*tracked, *self._replaced(account_key)]:
-                if self._trade_book(trade) in books:
-                    order = trade.order
-                    kind = (trade.contract.code, order.order_cond, order.action)
-                    today[kind] = today.get(kind, 0) + today_quantity(trade)
+        today = self._today(account_key)
         # A book that was closed out is missing from the answer. So is one whose
         # deals the server does not show yet; only the last answer decides.
         right = {
@@ -1467,6 +1475,35 @@ class PositionSync:
         }
         self._take_answer(account, right, positions, missed_deals)
         return {deal for book in right for deal in missed_deals.get(book, {})}
+
+    def _other_offsets(self, account: Account, positions: Positions) -> Set[Book]:
+        """Return the books whose yesterday's offsets differ from the answer's."""
+        local = self._local_positions(account)
+        return {
+            self._book(position)
+            for key, position in positions.items()
+            if key in local
+            and getattr(position, "yd_offset_quantity", 0)
+            != getattr(local[key], "yd_offset_quantity", 0)
+        }
+
+    def _today(self, account_key: str) -> Dict[Tuple[str, StockOrderCond, Action], int]:
+        """Return the lots of an account that were filled today."""
+        lots: Dict[Tuple[str, StockOrderCond, Action], int] = {}
+        shares: Dict[Tuple[str, StockOrderCond, Action], int] = {}
+        with self._trade_lock:
+            tracked = [t for key, t in self._trades.items() if key[0] == account_key]
+            for trade in [*tracked, *self._replaced(account_key)]:
+                order = trade.order
+                if not hasattr(order, "order_cond"):
+                    continue
+                kind = (trade.contract.code, order.order_cond, order.action)
+                lot = self._enum_value(getattr(order, "order_lot", ""))
+                total = shares if lot in ("Odd", "IntradayOdd") else lots
+                total[kind] = total.get(kind, 0) + today_quantity(trade)
+        for kind, quantity in shares.items():
+            lots[kind] = lots.get(kind, 0) + quantity // 1000
+        return lots
 
     @staticmethod
     def _adds_up(
@@ -1690,6 +1727,7 @@ class PositionSync:
                         self._note_stale_offsets(
                             account, {self._book(p) for p in positions.values()}
                         )
+                        self._note_unexplained(account, positions)
                         if self._stale_offsets.get(account_key):
                             self._recovery.request(
                                 account_key, POSITION_QUIET_SECONDS, forced=True

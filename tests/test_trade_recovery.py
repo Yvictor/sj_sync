@@ -2387,6 +2387,54 @@ class TestPositionConfirmation:
             local = sync._stock_positions[ACCOUNT]["2330", cash]
             assert (local.quantity, local.yd_offset_quantity) == (5, 1)
 
+    @pytest.mark.parametrize("threshold", [0, 60])
+    def test_manual_sync_before_the_trades_catch_up(self, server, threshold):
+        """After a new login the positions show a sell that the Trades do not yet."""
+        make, margin = TestRepeatedDisconnection, StockOrderCond.MarginTrading
+        sold = make.filled(server, "1", Action.Sell, margin)
+        filled = sold.status
+        sold.status = server.status(Status.Submitted, [], order_quantity=1)
+        sold.status.id = sold.order.id
+        rows = [make.row(5, 5, margin)]
+        server.api.list_trades.side_effect = lambda: [sold]
+        server.api.list_positions.side_effect = lambda **_kwargs: list(rows)
+        server.api.update_status.side_effect = lambda *_args, **_kwargs: None
+        with PositionSync(server.api, sync_threshold=threshold) as sync:
+            assert not sync._recovery._requests
+            rows[:] = [make.row(4, 5, margin)]
+            sync.sync_from_api()
+            assert sync._recovery._requests
+            sold.status = filled
+            assert idle(sync)
+            local = sync._stock_positions[ACCOUNT]["2330", margin]
+            assert (local.quantity, local.yd_offset_quantity) == (4, 1)
+
+    def test_every_check_repairs_the_offsets(self, server, sync):
+        """A later answer may show another order of the same deals."""
+        make, cash = TestRepeatedDisconnection, StockOrderCond.Cash
+        sold = make.filled(server, "1", Action.Sell, cash)
+        bought = make.filled(server, "2", Action.Buy, cash)
+        now = time.time()
+        sold.status.deals[0].ts, bought.status.deals[0].ts = now - 1, now - 2
+        sync._trades = {(ACCOUNT, f"order-{n}"): t for n, t in ((1, sold), (2, bought))}
+        server.api.list_trades.side_effect = lambda: [sold, bought]
+        answer = sync._build_positions(server.account, [make.row(5, 5, cash)], False)
+        local = copy.deepcopy(answer)
+        local["2330", cash].yd_offset_quantity = 1
+        sync._stock_positions[ACCOUNT] = local
+        sync._repair_offsets(server.account, {}, answer)
+        assert sync._stock_positions[ACCOUNT]["2330", cash].yd_offset_quantity == 0
+
+    def test_odd_lots_add_up_in_lots(self, server, sync):
+        odd = TestRepeatedDisconnection.filled(
+            server, "1", Action.Buy, StockOrderCond.Cash
+        )
+        odd.order.order_lot, odd.status.deals[0].quantity = "IntradayOdd", 1500
+        odd.status.deal_quantity = 1500
+        sync._trades = {(ACCOUNT, "order-1"): odd}
+        key = ("2330", StockOrderCond.Cash, Action.Buy)
+        assert sync._today(ACCOUNT) == {key: 1}
+
     def test_smart_sync_tells_margin_from_short(self, server):
         """After a short sell only: margin 5 and short 1, not margin 4."""
         make = TestRepeatedDisconnection
