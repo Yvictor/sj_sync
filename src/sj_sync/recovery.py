@@ -35,6 +35,9 @@ RETRY_SECONDS = (2.0, 5.0, 10.0, 30.0, 60.0)
 SPACING_SECONDS = 0.25
 MAX_TRACKED_GAP = 1000
 CALLBACK_WAIT_SECONDS = 1.0
+# Events that queued up behind a slow callback need a moment to be delivered.
+SLOW_CALLBACK_SECONDS = 0.05
+CALLBACK_SETTLE_SECONDS = 0.2
 # A running query ends within the default timeout of 5 seconds.
 EXIT_WAIT_SECONDS = 6.0
 
@@ -133,18 +136,24 @@ class RecoveryScheduler:
         self._last_run = float("-inf")
         self._closed = False
         self._callback_thread: Optional[int] = None
+        self._settled_at = 0.0
         self._thread: Optional[threading.Thread] = None
 
     @property
     def connected(self) -> bool:
         """Return whether requests may be sent."""
         with self._cond:
-            return self._ready() and not self._closed
+            return self._connected and not self._closed and self._blocked_for() == 0
 
-    def _ready(self) -> bool:
-        # A new disconnection cannot be seen while the user's callback occupies the
-        # thread that delivers session events.
-        return self._connected and self._callback_thread is None
+    def _blocked_for(self) -> Optional[float]:
+        """Return how long to hold requests back, or None until further notice.
+
+        A new disconnection cannot be seen while the user's callback occupies the
+        thread that delivers session events.
+        """
+        if self._callback_thread is not None:
+            return None
+        return max(0.0, self._settled_at - time.monotonic())
 
     @property
     def generation(self) -> int:
@@ -181,26 +190,36 @@ class RecoveryScheduler:
         with self._cond:
             previous = self._callback_thread
             self._callback_thread = threading.get_ident()
+        started = time.monotonic()
         try:
             yield
         finally:
             with self._cond:
                 self._callback_thread = previous
+                now = time.monotonic()
+                if now - started > SLOW_CALLBACK_SECONDS:
+                    self._settled_at = now + CALLBACK_SETTLE_SECONDS
                 self._cond.notify_all()
 
     def wait_for_callback(self) -> None:
         """Give a session event callback on another thread a moment to finish."""
         with self._cond:
-            if self._callback_thread != threading.get_ident():
-                self._cond.wait_for(
-                    lambda: self._callback_thread is None, CALLBACK_WAIT_SECONDS
-                )
+            deadline = time.monotonic() + CALLBACK_WAIT_SECONDS
+            while self._callback_thread != threading.get_ident():
+                blocked = self._blocked_for()
+                left = deadline - time.monotonic()
+                if blocked == 0 or left <= 0:
+                    return
+                self._cond.wait(left if blocked is None else min(blocked, left))
 
-    def request_all(self) -> None:
-        """Ask for every account to be recovered once connected."""
+    def request_sync(self, account_key: Optional[str] = None) -> None:
+        """Ask for one account, or all of them, to be recovered once connected."""
         with self._cond:
             if not self._closed:
-                self._all_accounts = True
+                if account_key is None or self._abandoned:
+                    self._all_accounts = True
+                else:
+                    self._add(account_key, 0.0, True)
                 self._start()
                 self._cond.notify_all()
 
@@ -265,7 +284,9 @@ class RecoveryScheduler:
         """Wait for a due request. Return None when closed."""
         with self._cond:
             while not self._closed:
-                if self._ready() and self._all_accounts:
+                blocked = self._blocked_for()
+                ready = self._connected and blocked == 0
+                if ready and self._all_accounts:
                     account_keys = self._accounts()
                     self._all_accounts = False
                     for account_key in account_keys:
@@ -273,8 +294,8 @@ class RecoveryScheduler:
                         request.due = time.monotonic()
                         request.attempts = 0
                         request.follow_up = True
-                timeout = None
-                if self._ready() and self._requests:
+                timeout = blocked or None
+                if ready and self._requests:
                     account_key, request = min(
                         self._requests.items(), key=lambda item: item[1].due
                     )

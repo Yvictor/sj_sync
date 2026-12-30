@@ -212,6 +212,7 @@ class Network:
         self.server = server
         self.down = False
         self.sent_while_down = 0
+        self.pause = 0.0  # Between two events.
         self._drop_next = False
         self._down_since = 0.0
         self._events = ThreadPoolExecutor(max_workers=1)
@@ -236,7 +237,11 @@ class Network:
         return guarded
 
     def emit(self, event_code):
-        self._events.submit(self.server.api.quote.emit, event_code)
+        def deliver():
+            self.server.api.quote.emit(event_code)
+            time.sleep(self.pause)
+
+        self._events.submit(deliver)
 
     def flush(self):
         self._events.submit(lambda: None).result(2)
@@ -793,6 +798,92 @@ class TestRepeatedDisconnection:
         assert server.trade.status.deal_quantity == 3
         sync.close()
         assert network.sent_while_down == 0
+
+    def test_event_waiting_behind_a_slow_callback(self, server, network):
+        """The callback returns, but event 12 is delivered a little later."""
+        with PositionSync(server.api) as sync:
+
+            def on_event(_resp_code, event_code, _info, _event):
+                if event_code == 13:
+                    sync.sync_from_api()
+                    network.drop()
+                    time.sleep(0.1)
+
+            server.api.quote.set_event_callback(on_event)
+            network.pause = 0.02
+            network.emit(13)
+            network.flush()
+            time.sleep(0.3)
+            assert network.sent_while_down == 0
+            server.api.quote.set_event_callback(lambda *_args: None)
+            server.held = 5
+            network.restore()
+            assert wait_until(lambda: held(sync) == 5)
+
+    def test_position_timeout_stops_a_manual_sync(self, server, sync):
+        second = SimpleNamespace(**{**vars(server.account), "account_id": "7654321"})
+        server.api.list_accounts.return_value = [server.account, second]
+        server.api.list_positions.side_effect = no_answer()
+        sync.sync_from_api()
+        assert server.api.update_status.call_count == 1
+        assert server.api.list_positions.call_count == 1
+
+    def test_manual_sync_goes_on_without_a_background(self, server, sync):
+        """Nothing else would ask for the other accounts."""
+        first = SimpleNamespace(**{**vars(server.account), "account_id": "7654321"})
+        server.api.list_accounts.return_value = [first, server.account]
+        sync._disable_recovery("test")
+        server.held = 5
+
+        def query(account, **_kwargs):
+            if account is first:
+                raise no_answer()
+            server.update_status()
+
+        server.api.update_status.side_effect = query
+        sync.sync_from_api()
+        assert held(sync) == 5
+
+    def test_syncing_one_account_in_a_callback_asks_only_for_it(self, server, sync):
+        second = SimpleNamespace(**{**vars(server.account), "account_id": "7654321"})
+        server.api.list_accounts.return_value = [server.account, second]
+        server.api.quote.set_event_callback(
+            lambda *_args: sync.sync_from_api(account=second)
+        )
+        server.api.quote.emit(0)
+        assert wait_until(lambda: server.api.update_status.called)
+        assert idle(sync)
+        queried = [c.args[0] for c in server.api.update_status.call_args_list]
+        assert all(account is second for account in queried)
+
+    def test_margin_sell_unknown_at_creation(self, server):
+        """2 margin lots yesterday, 1 sold today, but creation saw no Trades."""
+        order = server.trade.order
+        order.order_cond, order.action = StockOrderCond.MarginTrading, Action.Sell
+        order.quantity = 1
+        server.answer = server.status(Status.Filled, [("1", 1)], order_quantity=1)
+
+        def positions(**_kwargs):
+            position = Mock(spec=SjStockPosition)
+            position.code, position.direction = "2330", Action.Buy
+            position.quantity, position.yd_quantity = 1, 2
+            position.cond = StockOrderCond.MarginTrading
+            return [position]
+
+        failures = [no_answer()]
+
+        def query(*_args, **_kwargs):
+            if failures:
+                raise failures.pop()
+            server.update_status()
+
+        server.api.list_positions.side_effect = positions
+        server.api.update_status.side_effect = query
+        with PositionSync(server.api) as sync:
+            assert wait_until(
+                lambda: sync.list_positions()[0].yd_remaining_quantity == 1
+            )
+            assert held(sync) == 1
 
     def test_many_short_disconnections(self, server, network):
         with PositionSync(server.api) as sync:

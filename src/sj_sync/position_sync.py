@@ -187,7 +187,7 @@ class PositionSync:
         self._suspect_positions: Set[str] = set()
         self._recovery_available = True
         self._recovery_failures: Dict[str, int] = {}
-        self._timeouts = 0  # Queries that got no answer.
+        self._unanswered = threading.local()  # Queries of each thread.
         self._trade_aliases: Dict[Tuple[str, str], List[Trade]] = {}
         self._report_sequences = ReportSequenceTracker()
         self._recovery = RecoveryScheduler(
@@ -907,9 +907,13 @@ class PositionSync:
         return self._recovery.connected or not self._recovery_available
 
     def _note_failure(self, error: Exception) -> None:
-        """Count queries that got no answer. Shioaji has its own TimeoutError."""
+        """Remember a query without an answer. Shioaji has its own TimeoutError."""
         if type(error).__name__ == "TimeoutError":
-            self._timeouts += 1
+            self._unanswered.found = True
+
+    def _cut_off(self) -> bool:
+        """Return whether this thread should leave the rest to the background."""
+        return self._recovery_available and getattr(self._unanswered, "found", False)
 
     def _query_trades(
         self, account: Account, timeout: Optional[int] = None
@@ -1074,6 +1078,10 @@ class PositionSync:
                 if account_key in self._suspect_positions and not final:
                     return RecoveryResult.RECHECK
                 self._suspect_positions.discard(account_key)
+                if missed and self._contains_deals(account, missed, positions):
+                    # Only what they closed of yesterday's lots was unknown.
+                    self._replace_positions(account, positions, known)
+                    return RecoveryResult.DONE
                 # Without a missed deal, local yesterday offsets are right too.
                 return RecoveryResult.RECHECK if missed else RecoveryResult.DONE
             if positions == unconfirmed and now - last_deal > POSITION_SETTLE_SECONDS:
@@ -1113,6 +1121,35 @@ class PositionSync:
             expected.get(code, 0) == answer.get(code, 0)
             for code in {*expected, *answer}
         )
+
+    def _contains_deals(
+        self, account: Account, missed: Deals, positions: Positions
+    ) -> bool:
+        """Return whether yesterday's lots plus today's deals give the answer."""
+        account_key = self._get_account_key(account)
+        if account.account_type != AccountType.Stock:
+            return False
+        with self._trade_lock:
+            trades = [
+                (trade.contract.code, trade.order.action, trade.status.deal_quantity)
+                for key, trade in self._trades.items()
+                if key[0] == account_key
+            ]
+            codes = {
+                trade.contract.code
+                for order_id, _seq in missed
+                if (trade := self._trades.get((account_key, order_id)))
+            }
+        total = dict.fromkeys(codes, 0)
+        for code, action, quantity in trades:
+            if code in codes:
+                total[code] += quantity if action == Action.Buy else -quantity
+        for position in cast(Dict[object, StockPosition], positions).values():
+            if position.code in codes:
+                opened_today = position.quantity - position.yd_quantity
+                sign = 1 if position.direction == Action.Buy else -1
+                total[position.code] -= sign * opened_today
+        return not any(total.values())
 
     def _position_version(self, account_key: str) -> Tuple[int, int]:
         """Return a value that changes when a running position query is outdated."""
@@ -1650,22 +1687,27 @@ class PositionSync:
                 "Syncing in the background once Shioaji is connected and the session "
                 "event callback has returned. If it stopped reconnecting, log in again."
             )
-            self._recovery.request_all()
+            self._recovery.request_sync(
+                None if account is None else self._get_account_key(account)
+            )
             return
         recoverable = self._recoverable_accounts()
         failed = set()
+        self._unanswered.found = False
         accounts = self.api.list_accounts() if account is None else [account]
         for index, acc in enumerate(accounts):
             account_key = self._get_account_key(acc)
             again = False
-            timeouts = self._timeouts
             if account_key in recoverable:
                 repeat = self._query_trades(acc)
                 again = repeat is not False
                 if repeat is None:
                     failed.add(account_key)
-            if self._timeouts != timeouts:
-                # Probably cut off. Asking on would only block the caller longer.
+            last_deal = self._last_deal_monotonic.get(account_key, float("-inf"))
+            if not self._cut_off():
+                again |= not self._sync_account_positions(acc, refresh_trades=False)
+            if self._cut_off():
+                # Asking on would only block the caller longer.
                 logger.warning(
                     "Shioaji did not answer; keeping local positions and syncing "
                     "again in the background."
@@ -1675,8 +1717,6 @@ class PositionSync:
                     failed.add(key)
                     self._recovery.request(key, POSITION_QUIET_SECONDS, True)
                 break
-            last_deal = self._last_deal_monotonic.get(account_key, float("-inf"))
-            again |= not self._sync_account_positions(acc, refresh_trades=False)
             again |= time.monotonic() - last_deal < POSITION_SETTLE_SECONDS
             self._watch_positions(acc)
             if again:
