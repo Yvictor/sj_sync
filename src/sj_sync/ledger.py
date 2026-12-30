@@ -2,12 +2,15 @@
 
 import datetime
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .shioaji_compat import Deal, Status, Trade
 
 # Reports up to this long after the first query may already be part of it.
 CLOCK_MARGIN_SECONDS = 1.0
+
+# An answer that keeps showing an earlier price is believed after this many.
+MAX_OLD_PRICE_ANSWERS = 2
 
 _RANK = {"Inactive": 0, "PendingSubmit": 1, "PreSubmitted": 2, "Submitted": 3}
 _RANK["PartFilled"] = 4
@@ -39,6 +42,34 @@ def order_number(value: object) -> str:
     """Return a comparable order number, or nothing if it is not assigned yet."""
     text = value[:5] if isinstance(value, str) else ""
     return "" if text == "00000" else text
+
+
+class OrderIdentity:
+    """What is known about an order besides its ID, which can be used again."""
+
+    def __init__(self, number: str, side: str, code: str) -> None:
+        self.number = number
+        self.side = side
+        # Only for stocks: a futures report names the month behind TXFR1.
+        self.code = code
+        self.created = time.monotonic()
+
+    def conflicts(self, other: "OrderIdentity") -> bool:
+        """Return whether both describe different orders."""
+        return any(
+            mine and theirs and mine != theirs
+            for mine, theirs in (
+                (self.number, other.number),
+                (self.side, other.side),
+                (self.code, other.code),
+            )
+        )
+
+    def learn(self, other: "OrderIdentity") -> None:
+        """Fill in what was unknown."""
+        self.number = self.number or other.number
+        self.side = self.side or other.side
+        self.code = self.code or other.code
 
 
 def _number(value: Any) -> int:
@@ -76,6 +107,9 @@ class TradeLedger:
         # Reported fields with the version of the report that set them.
         self.fields: Dict[str, Tuple[int, Any]] = {}
         self.version = 0
+        # Prices that a later report replaced; an old answer can bring them back.
+        self._old_prices: Set[float] = set()
+        self._old_price_answers = 0
         self.absorb(trade)
 
     @property
@@ -107,7 +141,19 @@ class TradeLedger:
 
     def set_fields(self, fields: Dict[str, Any]) -> None:
         """Remember fields of the current report."""
+        if fields.get("modified_price"):
+            if "modified_price" in self.fields:
+                self._old_prices.add(self.fields["modified_price"][1])
+            self._old_prices.discard(fields["modified_price"])
+            self._old_price_answers = 0
         self.fields.update((k, (self.version, v)) for k, v in fields.items())
+
+    def _has_old_price(self, status: Any) -> bool:
+        """Return whether a status shows a price that was changed since."""
+        return (
+            status.modified_price in self._old_prices
+            and self._old_price_answers <= MAX_OLD_PRICE_ANSWERS
+        )
 
     def is_overwritten(self, trade: Trade) -> bool:
         """Return whether a query replaced the status that was written last."""
@@ -173,7 +219,8 @@ class TradeLedger:
         queried = {deal_seq(deal.seq) for deal in trade_deals(trade)}
         status = trade.status
         return (
-            not queried.issuperset(self.deals)
+            self._has_old_price(status)
+            or not queried.issuperset(self.deals)
             or _number(status.deal_quantity) < self.deal_quantity
             or _number(status.cancel_quantity) < self.cancel_quantity
             or (self.terminal is not None and status.status != self.terminal)
@@ -188,6 +235,8 @@ class TradeLedger:
 
     def learn_answer(self, trade: Trade, version: int) -> None:
         """Merge a query answer that was requested at ``version``."""
+        if trade.status.modified_price in self._old_prices:
+            self._old_price_answers += 1
         if version == self.version and not self.disagrees(trade):
             self._answer = trade.status
         self.unclear_cancel &= _number(trade.status.cancel_quantity) <= (
@@ -215,7 +264,9 @@ class TradeLedger:
             status.deals = list(self.deals.values())
         status.deal_quantity = self.deal_quantity
         status.cancel_quantity = self.cancel_quantity
-        price_lost = not status.modified_price and "modified_price" in self.fields
+        price_lost = "modified_price" in self.fields and (
+            not status.modified_price or self._has_old_price(status)
+        )
         for name, (version, value) in self.fields.items():
             if version > since or (price_lost and name.startswith("modified_")):
                 setattr(status, name, value)

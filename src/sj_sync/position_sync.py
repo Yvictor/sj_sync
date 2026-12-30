@@ -2,6 +2,7 @@
 
 from loguru import logger
 from typing import (
+    Set,
     Dict,
     Iterable,
     List,
@@ -41,6 +42,7 @@ from .shioaji_compat import (
     Unit,
 )
 from .ledger import (
+    OrderIdentity,
     TradeLedger,
     deal_seq,
     order_number,
@@ -74,6 +76,8 @@ TERMINAL_STATUSES = {Status.Filled, Status.Cancelled, Status.Failed}
 
 # Futures orders from other channels all have this number and hence the same ID.
 SHARED_SEQNO = "000000"
+# place_order() returns the Trade at most this long after the New report.
+NEW_ORDER_SECONDS = 30.0
 
 # Let the usual late New report or place_order() return before querying.
 UNRESOLVED_REPORT_SECONDS = 3.0
@@ -176,8 +180,11 @@ class PositionSync:
         # What is known about each order, and older objects a user may still hold.
         self._ledgers: Dict[Tuple[str, str], TradeLedger] = {}
         self._loading = True
-        # The previous order of an ID that is in use again, with its last status.
-        self._retired_trades: Dict[Tuple[str, str], Tuple[Trade, object]] = {}
+        # All orders that used an ID, and what tells them apart.
+        self._order_keys: Dict[Tuple[str, str], List[Tuple[str, str]]] = {}
+        self._identities: Dict[Tuple[str, str], OrderIdentity] = {}
+        # Accounts whose last position answer may lack deals that Trades have.
+        self._suspect_positions: Set[str] = set()
         self._recovery_available = True
         self._trade_aliases: Dict[Tuple[str, str], List[Trade]] = {}
         self._report_sequences = ReportSequenceTracker()
@@ -219,9 +226,13 @@ class PositionSync:
     def _trade_key(self, trade: Trade) -> Tuple[str, str]:
         """Return the stable account/order identity for a Native Trade."""
         order = getattr(trade, "order")
-        return self._get_account_key(order.account), self._order_id(
-            order.id, getattr(order, "seqno", ""), getattr(order, "ordno", "")
+        base = (
+            self._get_account_key(order.account),
+            self._order_id(
+                order.id, getattr(order, "seqno", ""), getattr(order, "ordno", "")
+            ),
         )
+        return self._resolve_key(base, self._identity_of(trade), trade)
 
     def _order_id(self, order_id: object, seqno: object, ordno: object) -> str:
         """Return an ID that tells orders with the shared number apart."""
@@ -250,13 +261,7 @@ class PositionSync:
 
     def _track_trade(self, key: Tuple[str, str], trade: Trade) -> None:
         """Track a Trade, keeping objects the user already holds up to date."""
-        retired = self._retired_trades.get(key)
-        if retired and retired[0] is trade and retired[1] is trade.status:
-            return  # Shioaji still lists the old order with this ID.
         previous = self._trades.get(key)
-        if previous is not None and not self._is_same_order(previous, trade):
-            self._forget_order(key)
-            previous = None
         self._trades[key] = trade
         if key not in self._ledgers:
             # Only the first load can contain cancels reported before this sync.
@@ -275,49 +280,110 @@ class PositionSync:
         self._write_trade(key, trade, ledger)
 
     @staticmethod
-    def _is_same_order(old: Trade, new: Trade) -> bool:
-        """Return whether two Trades with one ID are the same order.
-
-        An ID that is used again must not turn an old Trade into the new order.
-        """
-        if old is new:
-            return True
-        return PositionSync._is_same_identity(
-            old,
-            getattr(new.order, "action", None),
-            getattr(new.order, "ordno", ""),
+    def _identity_of(trade: Trade) -> OrderIdentity:
+        """Return the identity that a Trade shows right now."""
+        is_stock = isinstance(trade.contract, Stock)
+        return OrderIdentity(
+            order_number(getattr(trade.order, "ordno", "")),
+            PositionSync._side(getattr(trade.order, "action", "")),
+            str(trade.contract.code) if is_stock else "",
         )
 
     @staticmethod
-    def _is_same_identity(trade: Trade, action: object, ordno: object) -> bool:
-        """Compare what never changes for one order, as far as it is known."""
-        known = order_number(getattr(trade.order, "ordno", ""))
-        number = order_number(ordno)
-        if known and number and known != number:
-            return False
-        sides = {"Buy", "Sell"}
-        old_side = PositionSync._enum_value(getattr(trade.order, "action", ""))
+    def _side(action: object) -> str:
         side = PositionSync._enum_value(action)
-        return not {old_side, side} == sides
+        return side if side in ("Buy", "Sell") else ""
 
-    def _forget_order(self, key: Tuple[str, str]) -> None:
-        """Drop everything known about an order whose ID is used again."""
-        logger.warning(f"Order ID {key[1]} is used by a new order")
-        old = self._trades.pop(key, None)
-        if old is not None:
-            self._retired_trades[key] = (old, old.status)
+    def _resolve_key(
+        self,
+        base: Tuple[str, str],
+        identity: OrderIdentity,
+        trade: Optional[Trade] = None,
+        is_new: bool = False,
+    ) -> Tuple[str, str]:
+        """Return the key of one order among all orders that used its ID.
+
+        The first order keeps the plain ID. Everything known about it stays under
+        its own key, so another order can never change it.
+
+        Args:
+            base: Account and order ID
+            identity: What the report or Trade tells about the order
+            trade: The Trade to find a key for; None for a report
+            is_new: Whether this is a New report
+        """
+        if not self._live_trade_sync_enabled or "#" in base[1]:
+            return base
+        with self._trade_lock:
+            keys = self._order_keys.setdefault(base, [])
+            usable = [
+                key
+                for key in reversed(keys)
+                if not self._identities[key].conflicts(identity)
+                and (trade is not None or not self._is_past_order(key, is_new))
+            ]
+            held = [k for k in usable if trade and self._trades.get(k) is trade]
+            exact = [
+                key
+                for key in usable
+                if identity.number and self._identities[key].number == identity.number
+            ]
+            found = [k for k in held if k in exact] or exact or held
+            if not found:
+                found = [
+                    key
+                    for key in usable
+                    if trade is None or self._may_be_same(key, identity)
+                ]
+            if found:
+                key = found[0]
+                self._identities[key].learn(identity)
+            else:
+                key = (base[0], f"{base[1]}@{len(keys)}") if keys else base
+                keys.append(key)
+                self._identities[key] = identity
+                if len(keys) > 1:
+                    logger.warning(f"Order ID {base[1]} is used by another order")
+                    # A query tells the order number if it is still unknown.
+                    self._recovery.request(base[0], RECHECK_SECONDS, forced=True)
+            if trade is not None:
+                for other in keys:
+                    if other != key and self._trades.get(other) is trade:
+                        self._release_trade(other)
+            return key
+
+    def _may_be_same(self, key: Tuple[str, str], identity: OrderIdentity) -> bool:
+        """Return whether a Trade object may belong to an order seen in reports.
+
+        Shioaji returns a new order without its number, shortly after the report.
+        """
+        known = self._identities[key]
+        age = time.monotonic() - known.created
+        return bool(identity.number) or not known.number or age < NEW_ORDER_SECONDS
+
+    def _is_past_order(self, key: Tuple[str, str], is_new: bool) -> bool:
+        """Return whether a report now must be for a later order with this ID."""
+        ledger = self._ledgers.get(key)
+        return ledger is not None and (
+            ledger.is_from_another_day
+            or (is_new and ledger.new_reported and ledger.day != trading_day())
+        )
+
+    def _release_trade(self, key: Tuple[str, str]) -> None:
+        """Stop writing to a Trade that Shioaji turned into another order."""
+        self._trades.pop(key, None)
         self._ledgers.pop(key, None)
         self._trade_aliases.pop(key, None)
-        self._last_order_event_ts.pop(key, None)
-        for events in (
-            self._projected_deal_events,
-            self._seen_deal_events,
-            self._seen_order_events,
-        ):
-            events.difference_update([e for e in events if e[:2] == key])
-        self._position_deals.get(key[0], set()).difference_update(
-            [deal for deal in self._position_deals.get(key[0], ()) if deal[0] == key[1]]
-        )
+
+    def _tracked(self, key: Tuple[str, str]) -> Optional[Trade]:
+        """Return the Trade of a key if it still shows that order."""
+        trade, identity = self._trades.get(key), self._identities.get(key)
+        if trade is None or identity is None:
+            return trade
+        if identity.conflicts(self._identity_of(trade)):
+            self._release_trade(key)
+            return None
+        return trade
 
     def _ledger(self, key: Tuple[str, str], trade: Trade) -> TradeLedger:
         """Return the ledger of a tracked Trade, updated from its current state."""
@@ -377,6 +443,7 @@ class PositionSync:
                 )
                 if account_key in (None, key[0])
                 and key[0] not in keep
+                and "#" not in key[1]  # No query can ever explain these.
                 and key not in self._trades
             }
             self._discarded_order_keys.update(missing & self._pending_new_orders)
@@ -424,9 +491,7 @@ class PositionSync:
         event_key = (key[0], key[1], op_type, exchange_ts)
 
         with self._trade_lock:
-            if op_type == "New" and self._is_id_used_again(key, order_data):
-                self._forget_order(key)
-            trade = self._trades.get(key)
+            trade = self._tracked(key)
             if trade is None:
                 return False
             if event_key in self._seen_order_events:
@@ -435,9 +500,11 @@ class PositionSync:
             self._seen_order_events.add(event_key)
 
             last_ts = self._last_order_event_ts.get(key, float("-inf"))
-            if exchange_ts < last_ts:
+            # A late report is old news, except that its quantity still counts.
+            late = exchange_ts < last_ts
+            if late and (op_code != "00" or op_type not in {"UpdateQty", "Cancel"}):
                 return True
-            self._last_order_event_ts[key] = exchange_ts
+            self._last_order_event_ts[key] = max(exchange_ts, last_ts)
 
             status = trade.status
             ledger.new_reported |= op_type == "New"
@@ -454,6 +521,8 @@ class PositionSync:
                 ledger.terminal = Status.Cancelled
 
             for field in ("id", "seqno", "ordno", "custom_field"):
+                if field == "ordno" and not order_number(order_data.get(field)):
+                    continue
                 if field in order_data:
                     setattr(trade.order, field, order_data[field])
 
@@ -487,7 +556,8 @@ class PositionSync:
                 ):
                     fields["order_quantity"] = status_data["order_quantity"]
             ledger.touch()
-            ledger.set_fields(fields)
+            if not late:
+                ledger.set_fields(fields)
             self._write_trade(key, trade, ledger, since=ledger.version - 1)
             if ask_server or (op_type == "Cancel" and ledger.incomplete(trade)):
                 # A query already counted this cancel, or something was missed.
@@ -497,22 +567,23 @@ class PositionSync:
     def _order_trade_key(self, data: Dict) -> Tuple[str, str]:
         """Return the account/order identity from an order report."""
         order_data = data["order"]
-        return self._get_account_key(order_data["account"]), self._order_id(
-            order_data["id"], order_data.get("seqno", ""), order_data.get("ordno", "")
+        base = (
+            self._get_account_key(order_data["account"]),
+            self._order_id(
+                order_data["id"],
+                order_data.get("seqno", ""),
+                order_data.get("ordno", ""),
+            ),
         )
-
-    def _is_id_used_again(self, key: Tuple[str, str], order_data: Dict) -> bool:
-        """Return whether a New report belongs to another order than the tracked."""
-        trade, ledger = self._trades.get(key), self._ledgers.get(key)
-        if trade is None or ledger is None:
-            return False
-        return (
-            ledger.is_from_another_day
-            or (ledger.new_reported and ledger.day != trading_day())
-            or not self._is_same_identity(
-                trade, order_data.get("action", ""), order_data.get("ordno", "")
-            )
+        contract = data.get("contract", {})
+        is_stock = self._enum_value(contract.get("security_type", "")) == "STK"
+        identity = OrderIdentity(
+            order_number(order_data.get("ordno", "")),
+            self._side(order_data.get("action", "")),
+            str(contract.get("code", "")) if is_stock else "",
         )
+        op_type = self._enum_value(data["operation"]["op_type"])
+        return self._resolve_key(base, identity, is_new=op_type == "New")
 
     def _order_event_key(self, data: Dict) -> Tuple[str, str, str, float]:
         """Return the deduplication identity of an order report."""
@@ -676,7 +747,12 @@ class PositionSync:
         order_id = self._order_id(
             data["trade_id"], data.get("seqno", ""), data.get("ordno", "")
         )
-        return account_key, order_id, seq
+        identity = OrderIdentity(
+            order_number(data.get("ordno", "")),
+            self._side(data.get("action", "")),
+            str(data.get("code", "")) if "order_cond" in data else "",
+        )
+        return (*self._resolve_key((account_key, order_id), identity), seq)
 
     def _project_deal_event(self, data: Dict) -> bool:
         """Project a deal report into its Native Trade once."""
@@ -690,7 +766,7 @@ class PositionSync:
 
         trade_key = (event_key[0], event_key[1])
         with self._trade_lock:
-            trade = self._trades.get(trade_key)
+            trade = self._tracked(trade_key)
             if trade is None:
                 self._deferred_deals.setdefault(trade_key, {})[event_key] = data
                 self._recovery.request(trade_key[0], UNRESOLVED_REPORT_SECONDS)
@@ -803,7 +879,7 @@ class PositionSync:
             return True
         with self._trade_lock:
             return any(
-                key[0] == account_key
+                key[0] == account_key and "#" not in key[1]
                 for key in (*self._deferred_deals, *self._pending_order_events)
             )
 
@@ -826,8 +902,8 @@ class PositionSync:
         with self._trade_lock:
             versions = {
                 key: self._ledger(key, trade).version
-                for key, trade in self._trades.items()
-                if key[0] == account_key
+                for key in list(self._trades)
+                if key[0] == account_key and (trade := self._tracked(key))
             }
         trades: List[Trade] = []
         try:
@@ -865,17 +941,11 @@ class PositionSync:
         previous = self._trades.get(key)
         ledger = self._ledgers.get(key)
         repeat = False
-        if (
-            ledger is not None
-            and previous is not None
-            and self._is_same_order(previous, trade)
-        ):
+        if ledger is not None and previous is not None:
             version = versions.get(key, -1)
             repeat = ledger.disagrees(trade) or version != ledger.version
             ledger.learn_answer(trade, version)
         self._track_trade(key, trade)
-        if self._trades.get(key) is not trade:
-            return False
         ledger = self._ledgers[key]
         self._write_trade(key, trade, ledger)
         return repeat or ledger.incomplete(trade)
@@ -884,7 +954,7 @@ class PositionSync:
         """Undo what a failed query may have written to the user's Trades."""
         for key in keys:
             with self._trade_lock:
-                trade, ledger = self._trades.get(key), self._ledgers.get(key)
+                trade, ledger = self._tracked(key), self._ledgers.get(key)
                 if trade is not None and ledger and ledger.is_overwritten(trade):
                     ledger.absorb(trade)
                     self._write_trade(key, trade, ledger)
@@ -958,6 +1028,9 @@ class PositionSync:
                 return RecoveryResult.RECHECK
             unconfirmed = self._unconfirmed_positions.pop(account_key, None)
             if self._same_positions(account, positions):
+                if account_key in self._suspect_positions and not final:
+                    return RecoveryResult.RECHECK
+                self._suspect_positions.discard(account_key)
                 # Without a missed deal, local yesterday offsets are right too.
                 return RecoveryResult.RECHECK if missed else RecoveryResult.DONE
             if positions == unconfirmed and now - last_deal > POSITION_SETTLE_SECONDS:
@@ -1175,6 +1248,13 @@ class PositionSync:
                     not self._live_trade_sync_enabled
                     or version == self._position_version(account_key)
                 ):
+                    missed = known_deals - self._position_deals.get(account_key, set())
+                    if missed and not self._explains(account, missed, positions):
+                        # The answer may be older than these deals.
+                        self._suspect_positions.add(account_key)
+                        self._recovery.request(
+                            account_key, POSITION_QUIET_SECONDS, forced=True
+                        )
                     self._replace_positions(account, positions, known_deals)
                     logger.info(f"Synced positions from API for account {account_key}")
                     return True
@@ -1979,9 +2059,6 @@ class PositionSync:
             if self._has_deal_identity(deal_data):
                 event_key = self._deal_event_key(deal_data)
                 with self._trade_lock:
-                    ledger = self._ledgers.get(event_key[:2])
-                    if ledger is not None and ledger.is_from_another_day:
-                        self._forget_order(event_key[:2])
                     apply_position = event_key not in self._seen_deal_events
                     self._seen_deal_events.add(event_key)
                 self._project_deal_safely(deal_data)
@@ -2005,7 +2082,8 @@ class PositionSync:
     @staticmethod
     def _has_deal_identity(data: Dict) -> bool:
         """Return whether a deal report can be told apart from others."""
-        return "trade_id" in data and "exchange_seq" in data
+        needed = ("trade_id", "exchange_seq", "broker_id", "account_id")
+        return all(name in data for name in needed)
 
     def _apply_deal_to_positions(self, state: OrderState, data: Dict) -> None:
         """Apply a deal unless the last position query already contained it."""

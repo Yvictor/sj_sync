@@ -1,5 +1,6 @@
 """Detection and scheduling of missed-report recovery for Shioaji 1.2/1.3."""
 
+import atexit
 import threading
 import time
 from enum import Enum
@@ -22,6 +23,8 @@ RETRY_SECONDS = (2.0, 5.0, 10.0, 30.0, 60.0)
 # Keeps many accounts below Shioaji's limit of 25 account queries per 5 seconds.
 SPACING_SECONDS = 0.25
 MAX_TRACKED_GAP = 1000
+# A running query ends within the default timeout of 5 seconds.
+EXIT_WAIT_SECONDS = 6.0
 
 Missing = Tuple[str, str, int]
 
@@ -184,6 +187,7 @@ class RecoveryScheduler:
             self._requests.clear()
             self._cond.notify_all()
             thread = self._thread
+        atexit.unregister(self._stop_at_exit)
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=MIN_INTERVAL_SECONDS)
 
@@ -205,6 +209,17 @@ class RecoveryScheduler:
                 target=self._run, name="trade-recovery", daemon=True
             )
             self._thread.start()
+            atexit.register(self._stop_at_exit)
+
+    def _stop_at_exit(self) -> None:
+        """Stop the worker before Python exits.
+
+        A daemon thread that still logs while the interpreter shuts down makes
+        Python abort, and not every program calls close().
+        """
+        self.close()
+        if self._thread is not None:
+            self._thread.join(timeout=EXIT_WAIT_SECONDS)
 
     def _next(self) -> Optional[Tuple[str, _Request, int]]:
         """Wait for a due request. Return None when closed."""
@@ -279,6 +294,8 @@ class RecoveryScheduler:
                 request.forced = True
                 return
             request.waits = 0
+            if now >= request.confirm_at:
+                request.confirm_at = 0.0
             if request.follow_up:
                 request.follow_up = False
                 request.confirm_at = now + FOLLOW_UP_SECONDS
@@ -288,9 +305,9 @@ class RecoveryScheduler:
                 request.due = now + RECHECK_SECONDS[request.rechecks]
                 request.rechecks += 1
                 request.forced = True
-            elif request.confirm_at > now:
+            elif request.confirm_at:
+                # Other reasons may query earlier but do not replace this one.
                 request.due = request.confirm_at
-                request.confirm_at = 0.0
                 request.forced = True
             elif request.revision != revision:
                 request.due = now + MIN_INTERVAL_SECONDS

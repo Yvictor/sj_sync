@@ -200,6 +200,10 @@ recovers from this automatically, with nothing to configure:
   one ID. They are updated from reports only, because a query mixes them up.
 - Order IDs can be used again, even on the same day. A new order gets its own Trade
   when its order number, side or trading day shows that it is a different one.
+- Create `PositionSync` while connected. A disconnection that began before cannot be
+  detected, and querying then can freeze Python for up to a minute.
+- If deals arrive during every position query, a missed deal stays out of the local
+  positions until there is a short pause.
 - Without session events (a warning is logged) nothing is recovered automatically.
 
 On a new installation of Shioaji 1.2.x or 1.3.x, also install `"sentry-sdk<3"`;

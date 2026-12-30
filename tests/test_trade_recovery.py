@@ -1,6 +1,8 @@
 """Recovery of Trades and positions after missed reports (Shioaji 1.2/1.3)."""
 
 import datetime
+import subprocess
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -9,6 +11,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from sj_sync import PositionSync
+from shioaji.contracts import Stock
 from sj_sync import ledger as ledger_module
 from sj_sync import position_sync as position_sync_module
 from sj_sync import recovery as recovery_module
@@ -148,7 +151,15 @@ class Server:
     def report(self, state, data):
         self.api.set_order_callback.call_args.args[0](state, data)
 
-    def deal(self, seq, quantity=1, event_seq=None, seqno="000001", ordno="A0001"):
+    def deal(
+        self,
+        seq,
+        quantity=1,
+        event_seq=None,
+        seqno="000001",
+        ordno="A0001",
+        code="2330",
+    ):
         data = {
             "trade_id": "order-1",
             "seqno": seqno,
@@ -157,7 +168,7 @@ class Server:
             "broker_id": "9100",
             "account_id": "1234567",
             "action": "Buy",
-            "code": "2330",
+            "code": code,
             "order_cond": "Cash",
             "price": 100.0,
             "quantity": quantity,
@@ -236,6 +247,29 @@ class TestReconnect:
 
         assert wait_until(lambda: held(sync) == 5)
         assert server.trade.status.status == Status.Filled
+
+    def test_other_queries_do_not_replace_the_follow_up(
+        self, server, sync, monkeypatch
+    ):
+        monkeypatch.setattr(recovery_module, "FOLLOW_UP_SECONDS", 0.4)
+        server.api.quote.emit(13)
+        assert wait_until(lambda: server.api.update_status.call_count == 1)
+        sync._recovery.request(ACCOUNT, 0.05, forced=True)
+        assert wait_until(lambda: server.api.update_status.call_count == 2, 0.3)
+        assert wait_until(lambda: server.api.update_status.call_count == 3)
+        assert idle(sync)
+
+    def test_positions_behind_the_trades_after_a_new_login(self, server, sync):
+        server.api.quote.emit(1)
+        server.api.quote.emit(0)
+        server.answer = server.status(Status.PartFilled, [("1", 2)])
+        sync.sync_from_api()
+        assert (server.trade.status.deal_quantity, held(sync)) == (2, 0)
+        calls = server.api.list_positions.call_count
+        assert wait_until(lambda: server.api.list_positions.call_count > calls)
+        server.held = 2
+        assert wait_until(lambda: held(sync) == 2)
+        assert idle(sync)
 
     def test_failed_query_is_retried(self, server, sync):
         server.answer = server.status(Status.Cancelled, cancelled=5)
@@ -676,8 +710,27 @@ class TestLedger:
         sync._query_trades(server.account)
         assert server.trade.status.modified_price == 102
 
+    def test_old_answer_does_not_bring_back_an_earlier_price(self, server, sync):
+        self.change_price(server, 101)
+        self.change_price(server, 102, ts=4.0)
+        server.answer.modified_price = 101
+        assert sync._query_trades(server.account) is True
+        assert server.trade.status.modified_price == 102
+        # The report of a change back can be missed, so a repeated answer counts.
+        for _ in range(3):
+            sync._query_trades(server.account)
+        assert server.trade.status.modified_price == 101
+
+    def test_late_reduction_still_counts(self, server, sync):
+        self.change_price(server, 101)
+        server.cancel(2, op_type="UpdateQty", ts=2.5)
+        status = server.trade.status
+        assert (status.cancel_quantity, status.modified_price) == (2, 101)
+        server.deal("1", quantity=3)
+        assert server.trade.status.status == Status.Filled
+
     @staticmethod
-    def change_price(server, price):
+    def change_price(server, price, ts=3.0):
         server.report(
             OrderState.StockOrder,
             {
@@ -686,7 +739,7 @@ class TestLedger:
                     "id": "order-1",
                     "account": {"broker_id": "9100", "account_id": "1234567"},
                 },
-                "status": {"exchange_ts": 3.0, "modified_price": price},
+                "status": {"exchange_ts": ts, "modified_price": price},
                 "contract": {"security_type": "STK", "code": "2330"},
             },
         )
@@ -1079,9 +1132,8 @@ class TestReusedOrderId:
         assert old.status.status == Status.Filled
 
         self.new_order(server, "A0002")
-        key = (ACCOUNT, "order-1")
-        assert wait_until(lambda: sync._trades.get(key) not in (None, old))
-        new = sync.list_trades()[0]
+        assert wait_until(lambda: len(sync.list_trades()) == 2)
+        new = next(trade for trade in sync.list_trades() if trade is not old)
         assert old.order.ordno == "A0001"
         assert old.status.deal_quantity == 5
         assert new.order.ordno == "A0002"
@@ -1098,9 +1150,125 @@ class TestReusedOrderId:
             contract=old.contract,
             status=server.status(Status.Submitted),
         )
-        assert sync.list_trades() == [server.trade]
+        assert sync.list_trades() == [old, server.trade]
         assert server.trade.status.deal_quantity == 0
         assert old.order.ordno == "A0001"
+
+    @staticmethod
+    def native(server, code="2317", ordno=""):
+        """Return a new order as place_order() does, before its New report."""
+        order = SimpleNamespace(**{**vars(server.trade.order), "ordno": ordno})
+        return SimpleNamespace(
+            order=order,
+            contract=Stock(security_type="STK", exchange="TSE", code=code),
+            status=server.status(Status.PendingSubmit),
+        )
+
+    def external(self, server, sync):
+        """Return a Trade built from the report of another client's order."""
+        server.api.list_trades.side_effect = lambda: []
+        sync._trades.clear()
+        sync._ledgers.clear()
+        sync._order_keys.clear()
+        self.new_order(server, "A0001")
+        assert wait_until(lambda: sync.list_trades(), timeout=4)
+        return sync.list_trades()[0]
+
+    def test_new_order_without_a_number_is_kept_apart(self, server, sync):
+        old = self.external(server, sync)
+        server.deal("1", quantity=2)
+        new = self.native(server)
+        server.api.list_trades.side_effect = lambda: [new]
+
+        assert sync.list_trades() == [old, new]
+        assert old.order is not new.order
+        assert (old.order.ordno, old.status.deal_quantity) == ("A0001", 2)
+        assert new.status.deal_quantity == 0
+
+        server.deal("2", quantity=3, ordno="A0002", code="2317")
+        assert (old.status.deal_quantity, new.status.deal_quantity) == (2, 3)
+
+    def test_old_order_is_not_taken_for_a_new_one_without_a_number(
+        self, server, sync, monkeypatch
+    ):
+        """Same stock and side: only the time tells them apart."""
+        old = self.external(server, sync)
+        monkeypatch.setattr(position_sync_module, "NEW_ORDER_SECONDS", 0)
+        new = self.native(server, code="2330")
+        server.api.list_trades.side_effect = lambda: [new]
+        assert sync.list_trades() == [old, new]
+        assert old.order is not new.order
+
+        # The query then shows that it is the same order after all.
+        new.order.ordno = "A0001"
+        server.deal("1", quantity=2)
+        assert sync.list_trades() == [new]
+        assert old.order is new.order
+        assert new.status.deal_quantity == 2
+
+    def test_late_return_of_place_order_is_the_same_order(self, server, sync):
+        old = self.external(server, sync)
+        new = self.native(server, code="2330")
+        server.api.list_trades.side_effect = lambda: [new]
+        assert sync.list_trades() == [new]
+        server.deal("1", quantity=5)
+        assert old.status.status == new.status.status == Status.Filled
+
+    @pytest.mark.parametrize("op_type", ["UpdatePrice", "UpdateQty", "Cancel"])
+    def test_report_of_another_order_does_not_change_this_one(
+        self, server, sync, op_type
+    ):
+        old = server.trade
+        self.new_order(server, "A0001")
+        server.report(
+            OrderState.StockOrder,
+            {
+                "operation": {"op_type": op_type, "op_code": "00", "op_msg": ""},
+                "order": {
+                    "id": "order-1",
+                    "ordno": "A0002",
+                    "account": {"broker_id": "9100", "account_id": "1234567"},
+                },
+                "status": {
+                    "exchange_ts": time.time() + 9,
+                    "modified_price": 105,
+                    "cancel_quantity": 1,
+                },
+                "contract": {"security_type": "STK", "code": "2330"},
+            },
+        )
+        assert old.order.ordno == "A0001"
+        status = old.status
+        assert (status.modified_price, status.cancel_quantity) == (0, 0)
+        assert status.status == Status.Submitted
+
+    def test_deal_before_the_new_report_reaches_the_new_order(self, server, sync):
+        old = server.trade
+        self.new_order(server, "A0001")
+        server.deal("9", ordno="A0002001")
+        server.held = 1
+        assert old.status.deal_quantity == 0
+
+        self.new_order(server, "A0002")
+        assert wait_until(lambda: len(sync.list_trades()) == 2)
+        new = next(trade for trade in sync.list_trades() if trade is not old)
+        assert wait_until(lambda: new.status.deal_quantity == 1)
+        server.deal("9", ordno="A0002001")
+        assert (new.status.deal_quantity, held(sync)) == (1, 1)
+
+    def test_trade_that_shioaji_turned_into_another_order(self, server, sync):
+        trade = server.trade
+        self.new_order(server, "A0001")
+        server.deal("1", quantity=5)
+        # A query puts the new order into the existing object.
+        trade.order = SimpleNamespace(**{**vars(trade.order), "ordno": "A0002"})
+        trade.status = server.status(Status.Submitted)
+
+        server.deal("2", quantity=1, ordno="A0001")  # A late report of the old one
+        assert trade.status.deal_quantity == 0
+        assert sync.list_trades() == [trade]
+        server.deal("3", quantity=2, ordno="A0002")
+        assert trade.status.deal_quantity == 2
 
     def test_same_deal_number_on_the_next_day_counts(self, server, sync, monkeypatch):
         server.deal("7", quantity=5)
@@ -1118,6 +1286,7 @@ class TestReusedOrderId:
         server.api.list_trades.side_effect = lambda: []
         for ordno in ("b0001", "b0002"):
             self.new_order(server, ordno, seqno="000000")
+        sync.sync_from_api()  # Must not drop what is still being classified.
         assert wait_until(lambda: len(sync.list_trades()) == 3, timeout=4)
         trades = {t.order.ordno: t for t in sync.list_trades() if t != server.trade}
         assert set(trades) == {"b0001", "b0002"}
@@ -1139,6 +1308,36 @@ class TestReusedOrderId:
         sync._query_trades(server.account)
         assert server.trade.status.deal_quantity == 0
         assert sync.list_trades() == [server.trade, shared]
+
+
+EXIT_PROGRAM = """
+import sys
+import time
+from sj_sync import recovery
+
+def recover(*_args):
+    sys.stderr.write("x" * 200000)
+    return recovery.RecoveryResult.WAIT
+
+recovery.WAIT_SECONDS = (0.0,)
+scheduler = recovery.RecoveryScheduler(lambda: ["a"], lambda _: True, recover)
+scheduler.request("a", 0.0, forced=True)
+time.sleep(0.1)
+print("exiting", flush=True)
+"""
+
+
+def test_program_can_exit_without_close():
+    """A worker that writes to stderr during interpreter shutdown aborts Python."""
+    program = subprocess.Popen(
+        [sys.executable, "-c", EXIT_PROGRAM],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert program.stdout.readline()
+    time.sleep(1.5)  # The full pipe keeps the worker inside its write.
+    program.communicate(timeout=30)
+    assert program.returncode == 0
 
 
 @live_sync_only
