@@ -2,6 +2,7 @@
 
 import copy
 import datetime
+import random
 import subprocess
 import sys
 import threading
@@ -951,7 +952,9 @@ class TestRepeatedDisconnection:
             cash: held_lots("2317", 1, 2, 1, cash[1]),
         }
         sold = SimpleNamespace(
-            order=SimpleNamespace(action=Action.Sell, account=account),
+            order=SimpleNamespace(
+                action=Action.Sell, account=account, order_cond=StockOrderCond.Cash
+            ),
             contract=SimpleNamespace(code="2317"),
             status=server.status(Status.Filled, [("9", 1)]),
         )
@@ -965,9 +968,175 @@ class TestRepeatedDisconnection:
         local = sync._stock_positions[ACCOUNT]
         assert local[margin].yd_offset_quantity == 1
         assert local[cash].yd_offset_quantity == 1
+        # Closed out, so the answer has no row for it.
+        assert sync._repair_offsets(account, missed, {}) == {("order-9", "9")}
+        # Opposite deals that the list lacks must not cancel each other out.
+        extra = [copy.deepcopy(sold), copy.deepcopy(sold)]
+        extra[0].order.action = Action.Buy
+        for number, trade in enumerate(extra):
+            sync._trades[ACCOUNT, f"extra-{number}"] = trade
+        assert sync._repair_offsets(account, missed, answer) == set()
+        sync._trades = {(ACCOUNT, "order-9"): sold}
         # An empty answer does not explain a buy; it may be behind.
         sold.order.action = Action.Buy
         assert sync._repair_offsets(account, missed, {}) == set()
+
+    @pytest.mark.parametrize("seed", range(6))
+    def test_random_stocks_and_disconnections(self, server, network, seed):
+        """Three stocks, every order condition, and reports lost at random.
+
+        Afterwards everything equals what a new PositionSync would load.
+        """
+        cash, margin, short = (
+            StockOrderCond.Cash,
+            StockOrderCond.MarginTrading,
+            StockOrderCond.ShortSelling,
+        )
+        generator = random.Random(seed)
+        codes = ("2330", "2317", "2303")
+        yesterday = {
+            (code, cond): generator.randint(0, 3)
+            for code in codes
+            for cond in (generator.choice([(cash,), (margin, short)]))
+        }
+        new = dict.fromkeys(yesterday, 0)
+        old = dict(yesterday)
+        listed, answers = [], []
+
+        def positions(**_kwargs):
+            result = []
+            for (code, cond), before in yesterday.items():
+                quantity = old[code, cond] + new[code, cond]
+                if quantity:
+                    position = Mock(spec=SjStockPosition)
+                    position.code, position.cond = code, cond
+                    position.direction = Action.Sell if cond == short else Action.Buy
+                    position.quantity, position.yd_quantity = quantity, before
+                    result.append(position)
+            return result
+
+        def query(*_args, **_kwargs):
+            listed[:] = [trade for trade, _status in answers]
+            for trade, status in answers:
+                trade.status = SimpleNamespace(**vars(status))
+
+        def deal(number):
+            code, cond = generator.choice(list(new))
+            key, quantity = (code, cond), generator.randint(1, 3)
+            opens = generator.random() < 0.6
+            if opens:
+                other = (code, {margin: short, short: margin}.get(cond))
+                offset = min(quantity, new.get(other, 0))
+                if offset:
+                    new[other] -= offset
+                new[key] += quantity - offset
+            else:
+                if cond == cash:
+                    quantity = min(quantity, old[key] + new[key])
+                    today = min(quantity, new[key])
+                    new[key] -= today
+                    old[key] -= quantity - today
+                else:
+                    quantity = min(quantity, old[key])
+                    old[key] -= quantity
+            if not quantity:
+                return
+            action = Action.Buy if opens != (cond == short) else Action.Sell
+            order_id = f"order-{number}"
+            status = server.status(
+                Status.Filled, [(f"{number}", quantity)], order_quantity=quantity
+            )
+            status.id = order_id
+            status.deals[0].ts = float(number)
+            trade = SimpleNamespace(
+                order=SimpleNamespace(
+                    id=order_id,
+                    account=server.account,
+                    ordno=f"A{number:04}",
+                    quantity=quantity,
+                    price=100.0,
+                    order_cond=cond,
+                    order_lot="Common",
+                    action=action,
+                ),
+                contract=SimpleNamespace(code=code),
+                status=server.status(Status.Submitted, order_quantity=quantity),
+            )
+            trade.status.id = order_id
+            answers.append((trade, status))
+            if generator.random() < 0.7:
+                listed.append(trade)  # Placed by this program.
+            if not network.down:
+                server.report(
+                    OrderState.StockDeal,
+                    {
+                        "trade_id": order_id,
+                        "seqno": f"{number:06}",
+                        "ordno": f"A{number:04}000",
+                        "exchange_seq": f"{number}",
+                        "broker_id": "9100",
+                        "account_id": "1234567",
+                        "action": action.value,
+                        "code": code,
+                        "order_cond": cond.value,
+                        "order_lot": "Common",
+                        "price": 100.0,
+                        "quantity": quantity,
+                        "ts": float(number),
+                    },
+                )
+
+        def state(sync):
+            return {
+                (p.code, p.cond, p.direction, p.quantity, p.yd_remaining_quantity)
+                for p in sync.list_positions()
+                if p.quantity
+            }
+
+        failures = generator.choice([0, 0, 1, 2])
+
+        def failing(*args, **kwargs):
+            nonlocal failures
+            if failures:
+                failures -= 1
+                raise no_answer()
+            query(*args, **kwargs)
+
+        server.api.update_status.side_effect = network.guard(failing)
+        server.api.list_positions.side_effect = network.guard(positions)
+        server.api.list_trades.side_effect = lambda: list(listed)
+        for number in range(1, generator.randint(1, 5)):
+            network.down = True  # Before this program started.
+            deal(number)
+        network.down = False
+        number = 10
+        with PositionSync(server.api) as sync:
+            for _ in range(generator.randint(1, 4)):
+                for _ in range(generator.randint(0, 3)):
+                    deal(number := number + 1)
+                    time.sleep(generator.choice([0, 0, 0.03]))
+                network.drop()
+                time.sleep(generator.choice([0, 0.03]))
+                for _ in range(generator.randint(0, 4)):
+                    deal(number := number + 1)
+                network.restore()
+                time.sleep(generator.choice([0, 0.03, 0.2]))
+            network.flush()
+            with PositionSync(server.api) as fresh:
+                expected = state(fresh)
+            quantities = {
+                (code, cond): old[code, cond] + new[code, cond] for code, cond in new
+            }
+            assert {(row[0], row[1]): row[3] for row in expected} == {
+                key: quantity for key, quantity in quantities.items() if quantity
+            }
+            assert wait_until(lambda: state(sync) == expected, 4), (
+                state(sync) ^ expected
+            )
+            assert idle(sync)
+            assert state(sync) == expected
+            for trade, status in answers:
+                assert trade.status.deal_quantity == status.deal_quantity
 
     def test_many_short_disconnections(self, server, network):
         with PositionSync(server.api) as sync:

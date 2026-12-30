@@ -1138,32 +1138,45 @@ class PositionSync:
                 position.quantity - position.yd_quantity
             )
 
-        def net(trades: Iterable[Trade]) -> Dict[str, int]:
-            total: Dict[str, int] = {}
+        def dealt(trades: Iterable[Trade]) -> Dict[str, Dict[Tuple[bool, bool], int]]:
+            """Sum each stock's deals by (bought, short selling)."""
+            total: Dict[str, Dict[Tuple[bool, bool], int]] = {}
             for trade in trades:
-                if self._get_account_key(trade.order.account) == account_key:
-                    sign = 1 if trade.order.action == Action.Buy else -1
-                    code = trade.contract.code
-                    quantity = sign * trade.status.deal_quantity
-                    total[code] = total.get(code, 0) + quantity
+                order, quantity = trade.order, trade.status.deal_quantity
+                if quantity and self._get_account_key(order.account) == account_key:
+                    kind = (
+                        order.action == Action.Buy,
+                        order.order_cond == StockOrderCond.ShortSelling,
+                    )
+                    kinds = total.setdefault(trade.contract.code, {})
+                    kinds[kind] = kinds.get(kind, 0) + quantity
             return total
+
+        def explained(code: str) -> bool:
+            kinds = known.get(code, {})
+            if kinds != listed.get(code, {}):
+                return False
+            net = sum(q if bought else -q for (bought, _), q in kinds.items())
+            if net == opened.get(code, 0):
+                return True
+            # A stock that was closed out is missing from the answer.
+            left = sum(
+                q if bought != short else -q for (bought, short), q in kinds.items()
+            )
+            return code not in opened and left < 0
 
         # The answer's offsets come from the SDK's own list, which may still lack
         # a deal that was already reported.
-        listed = net(self.api.list_trades())
+        listed = dealt(self.api.list_trades())
         with self._trade_lock:
             codes = {
                 (order_id, seq): trade.contract.code
                 for order_id, seq in missed
                 if (trade := self._trades.get((account_key, order_id)))
             }
-            known = net(self._trades.values())
-        covered = {
-            deal
-            for deal, code in codes.items()
-            if listed.get(code, 0) == known.get(code, 0) == opened.get(code, 0)
-        }
-        if covered:
+            known = dealt(self._trades.values())
+        covered = {deal for deal, code in codes.items() if explained(code)}
+        if covered and not self._closed:
             right = {codes[deal] for deal in covered}
             local = self._stock_positions.setdefault(account_key, {})
             local.update({key: p for key, p in answer.items() if p.code in right})
