@@ -1090,6 +1090,81 @@ class TestRepeatedDisconnection:
             assert wait_until(done)
             assert set(totals) == {1}
 
+    @pytest.mark.parametrize(
+        "yesterday, sold_first, buys, lagging, shown",
+        [
+            # Positions show one half of a change between margin and cash.
+            ({"margin": 1}, False, "cash", "cash", {1}),
+            ({"cash": 1}, False, "margin", "cash", {1}),
+            # The cash lots were sold before, and are bought back while down.
+            ({"cash": 1, "margin": 1}, True, "cash", "cash", {1}),
+        ],
+    )
+    def test_positions_behind_the_trades(
+        self, server, yesterday, sold_first, buys, lagging, shown
+    ):
+        conds = {
+            "cash": StockOrderCond.Cash,
+            "margin": StockOrderCond.MarginTrading,
+        }
+        sells = "margin" if buys == "cash" else "cash"
+        rows = {name: self.row(1, 1, conds[name]) for name in yesterday}
+        trades, totals = [], []
+        if sold_first:
+            trades.append(self.filled(server, "1", Action.Sell, conds["cash"]))
+            del rows["cash"]
+        server.api.list_trades.side_effect = lambda: list(trades)
+        server.api.list_positions.side_effect = lambda **_kwargs: list(rows.values())
+        server.api.update_status.side_effect = lambda *_args, **_kwargs: None
+        with PositionSync(server.api) as sync:
+            server.api.quote.emit(12)
+            trades.append(self.filled(server, "2", Action.Sell, conds[sells]))
+            trades.append(self.filled(server, "3", Action.Buy, conds[buys]))
+            done = {buys: self.row(1, 0, conds[buys])}
+            half = dict(rows)
+            if lagging == buys:
+                half.pop(sells)  # Only the sell shows.
+            else:
+                half.update(done)  # Only the buy shows.
+            rows.clear()
+            rows.update(half)
+            server.api.quote.emit(13)
+
+            def total():
+                totals.append(sum(p.quantity for p in sync.list_positions()))
+                return server.api.list_positions.call_count
+
+            assert wait_until(lambda: total() >= 2)
+            rows.clear()
+            rows.update(done)
+            assert wait_until(
+                lambda: total()
+                and [p.cond for p in sync.list_positions()] == [conds[buys]]
+            )
+            assert set(totals) == shown
+
+    def test_buys_of_the_same_stock_need_not_wait(self, server):
+        cash, margin = StockOrderCond.Cash, StockOrderCond.MarginTrading
+        trades, rows = [], []
+        server.api.list_trades.side_effect = lambda: list(trades)
+        server.api.list_positions.side_effect = lambda **_kwargs: list(rows)
+        server.api.update_status.side_effect = lambda *_args, **_kwargs: None
+        with PositionSync(server.api) as sync:
+            seen = []
+            replace = sync._replace_positions
+
+            def record(*args):
+                replace(*args)
+                seen.append([p.cond for p in args[1].values()])
+
+            sync._replace_positions = record
+            server.api.quote.emit(12)
+            trades.append(self.filled(server, "1", Action.Buy, margin))
+            rows += [self.row(1, 0, cash), self.row(1, 0, margin)]
+            server.api.quote.emit(13)
+            assert wait_until(lambda: seen)
+            assert seen[0] == [margin]
+
     def test_margin_offset_is_right_together_with_missed_cash(self, server):
         cash, margin = StockOrderCond.Cash, StockOrderCond.MarginTrading
         trades, rows = [], [self.row(2, 2, margin)]

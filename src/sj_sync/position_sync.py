@@ -1076,19 +1076,24 @@ class PositionSync:
             self._position_wait_since.pop(account_key, None)
             missed = known - self._position_deals.get(account_key, set())
             missed_deals = self._missed_deals(account, missed)
-            changed = self._changed_books(account, positions)
-            explained = self._explained(account, missed_deals, positions) & changed
-            # Margin lots turned into cash lots must not vanish in between.
-            unclear = {book[0] for book in changed - explained}
-            explained = {book for book in explained if book[0] not in unclear}
-            self._take_answer(account, explained, positions, missed_deals)
-            changed -= explained
-            answer = {k: p for k, p in positions.items() if self._book(p) in changed}
-            unconfirmed = self._unconfirmed_positions.pop(account_key, None)
             suspect = account_key in self._suspect_positions and not final
             if not suspect:
                 # Without a missed deal, local yesterday offsets are right too.
                 missed -= self._repair_offsets(account, missed_deals, positions, final)
+                missed_deals = self._missed_deals(account, missed)
+            changed = self._changed_books(account, positions)
+            explained = self._explained(account, missed_deals, positions) & changed
+            explained = {
+                book
+                for book in explained
+                if not self._half_done(
+                    account, book, explained, missed_deals, positions
+                )
+            }
+            self._take_answer(account, explained, positions, missed_deals)
+            changed -= explained
+            answer = {k: p for k, p in positions.items() if self._book(p) in changed}
+            unconfirmed = self._unconfirmed_positions.pop(account_key, None)
             if not changed:
                 if explained or suspect:
                     return RecoveryResult.RECHECK
@@ -1156,20 +1161,48 @@ class PositionSync:
         positions: Positions,
     ) -> Set[Book]:
         """Return the books whose missed deals turn local positions into the answer."""
+        return {
+            book
+            for book, deals in missed_deals.items()
+            if sum(deals.values()) == self._moved(account, book, positions)
+        }
 
-        def net(items: Positions, book: Book) -> int:
+    def _moved(self, account: Account, book: Book, positions: Positions) -> int:
+        """Return how far the answer's signed quantity of a book is from the local."""
+
+        def net(items: Positions) -> int:
             return sum(
                 p.quantity if p.direction == Action.Buy else -p.quantity
                 for p in items.values()
                 if self._book(p) == book
             )
 
-        local = self._local_positions(account)
-        return {
-            book
-            for book, deals in missed_deals.items()
-            if net(local, book) + sum(deals.values()) == net(positions, book)
-        }
+        return net(positions) - net(self._local_positions(account))
+
+    def _half_done(
+        self,
+        account: Account,
+        book: Book,
+        explained: Set[Book],
+        missed_deals: MissedDeals,
+        positions: Positions,
+    ) -> bool:
+        """Return whether the other half of a margin to cash change is still unclear.
+
+        Taking one half would show the lots twice, or not at all.
+        """
+        other = (book[0], not book[1])
+        if other in explained:
+            return False
+        if other in self._changed_books(account, positions):
+            return (
+                self._moved(account, other, positions)
+                * self._moved(account, book, positions)
+                <= 0
+            )
+        # The Trades show deals that the positions do not have yet.
+        ahead = sum(missed_deals.get(other, {}).values())
+        return ahead * self._moved(account, book, positions) < 0
 
     def _take_answer(
         self,
@@ -1301,7 +1334,11 @@ class PositionSync:
         right = {
             book
             for book in books - incomplete
-            if net[book] == opened.get(book, 0) or (final and book not in held)
+            if (
+                net[book] == opened.get(book, 0)
+                and (book in held or not sum(missed_deals.get(book, {}).values()))
+            )
+            or (final and book not in held)
         }
         self._take_answer(account, right, positions, missed_deals)
         return {deal for book in right for deal in missed_deals.get(book, {})}
