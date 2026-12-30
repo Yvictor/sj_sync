@@ -91,7 +91,7 @@ UNEXPLAINED_SECONDS = 60.0
 # A position answer that contradicts the reports needs this long without deals.
 POSITION_SETTLE_SECONDS = 10.0
 MAX_SYNC_ATTEMPTS = 3
-# How often to ask again once the deals that kept an answer in doubt have stopped.
+# How often to ask again when the last answer is still in doubt.
 MAX_CONFIRMATIONS = 3
 # How long automatic recovery waits for an answer at first; doubled on failure.
 FIRST_TIMEOUT_MS = 5000
@@ -182,7 +182,7 @@ class PositionSync:
         self._position_deals: Dict[str, Deals] = {}
         # An answer that no known deal explains, waiting to be confirmed.
         self._unconfirmed_positions: Dict[str, Dict[Book, Positions]] = {}
-        # Confirmations left after deals kept an answer in doubt, by account.
+        # Extra queries used to confirm a last answer in doubt, by account.
         self._confirmations: Dict[str, int] = {}
         # When each code was last dealt, by account.
         self._last_code_deal: Dict[str, Dict[str, float]] = {}
@@ -1110,7 +1110,8 @@ class PositionSync:
                 for book in changed
             }
             unconfirmed = self._unconfirmed_positions.pop(account_key, {})
-            confirmations = self._confirmations.pop(account_key, 0)
+            confirmations = self._confirmations.pop(account_key, 0) if final else 0
+            more = final and confirmations < MAX_CONFIRMATIONS
             if not changed:
                 if explained or suspect:
                     return RecoveryResult.RECHECK
@@ -1135,20 +1136,17 @@ class PositionSync:
             if settled:
                 self._take_answer(account, settled, positions, missed_deals)
                 self._unexplained_until[account_key] = now + UNEXPLAINED_SECONDS
-            if doubted and (busy or confirmations or not final):
+            if doubted and (busy or more or not final):
                 self._unconfirmed_positions[account_key] = {
                     book: answers[book] for book in changed - settled
                 }
-            if busy:
-                # Do not give up while deals of the same code keep it in doubt, nor
-                # on the first answer after them.
-                self._confirmations[account_key] = MAX_CONFIRMATIONS
-                if final:
-                    return RecoveryResult.WAIT
-            elif doubted and confirmations:
-                self._confirmations[account_key] = confirmations - final
-                if final:
-                    return RecoveryResult.CONFIRM
+            if final and busy:
+                # Do not give up while deals of the same code keep it in doubt.
+                return RecoveryResult.WAIT
+            if doubted and more:
+                # Never drop the last answer without asking whether it stays.
+                self._confirmations[account_key] = confirmations + 1
+                return RecoveryResult.CONFIRM
         return RecoveryResult.RECHECK
 
     @staticmethod
@@ -2047,7 +2045,6 @@ class PositionSync:
         account_key = self._get_account_key(query_account)
         last_deal_before_query = self._last_deal_time.get(account_key)
         version = self._position_version(account_key)
-        known_deals = self._known_deals(account_key)
 
         # Query API
         try:
@@ -2086,7 +2083,6 @@ class PositionSync:
             api_positions_pnl,
             local_positions,
             version,
-            known_deals,
         )
 
         return result
@@ -2097,7 +2093,6 @@ class PositionSync:
         api_positions_pnl: list,
         local_positions: Union[List[StockPosition], List[FuturesPosition]],
         version: Optional[Tuple[int, int]] = None,
-        known_deals: Optional[Deals] = None,
     ) -> None:
         """Background thread to compare and sync positions.
 
@@ -2106,14 +2101,11 @@ class PositionSync:
             api_positions_pnl: API positions result
             local_positions: Local positions snapshot (captured before thread execution)
             version: Position version before the query, to discard outdated answers
-            known_deals: Deals known before the query
         """
         try:
             account_key = self._get_account_key(query_account)
             if self._live_trade_sync_enabled and version is not None:
-                self._replace_if_current(
-                    query_account, api_positions_pnl, version, known_deals or set()
-                )
+                self._replace_if_current(query_account, api_positions_pnl, version)
                 return
             if query_account.account_type == AccountType.Stock:
                 stock_local = [
@@ -2133,7 +2125,6 @@ class PositionSync:
         account: Account,
         api_positions_pnl: list,
         version: Tuple[int, int],
-        known_deals: Deals,
     ) -> None:
         """Apply a smart-sync answer unless a deal or another query came later."""
         account_key = self._get_account_key(account)
@@ -2143,15 +2134,14 @@ class PositionSync:
                 logger.info("Positions changed since the API query; keeping local ones")
             elif self._changed_books(account, positions):
                 logger.warning(f"Local positions of {account_key} differed from API")
-                known = self._known_deals(account_key)
-                missed = known - self._position_deals.get(account_key, set())
+                applied = set(self._position_deals.get(account_key, set()))
+                missed = self._known_deals(account_key) - applied
                 missed_deals = self._missed_deals(account, missed)
-                # Deals found meanwhile are in the answer if they explain it.
+                # Missed deals are only in the answer if they explain it.
                 for book in self._explained(account, missed_deals, positions):
-                    known_deals = known_deals | set(missed_deals[book])
-                self._replace_positions(account, positions, known_deals)
-                if known - known_deals:
-                    # Found meanwhile, and the answer may have them or not.
+                    applied.update(missed_deals[book])
+                self._replace_positions(account, positions, applied)
+                if missed - applied:
                     self._suspect_positions.add(account_key)
                     self._recovery.request(
                         account_key, POSITION_QUIET_SECONDS, forced=True

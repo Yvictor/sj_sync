@@ -1936,7 +1936,7 @@ class TestPositionConfirmation:
             version = sync._position_version(ACCOUNT)
             server.held = 2
             sync._sync_account_positions(server.account, refresh_trades=False)
-            sync._replace_if_current(server.account, [], version, set())
+            sync._replace_if_current(server.account, [], version)
             assert sum(p.quantity for p in sync._get_local_positions()) == 2
 
     def test_manual_sync_queries_every_signed_account(self, server, sync):
@@ -2063,7 +2063,7 @@ class TestPositionConfirmation:
         sync._suspect_positions.add(ACCOUNT)
         sync._last_code_deal[ACCOUNT] = {"2330": time.monotonic() + 0.4}
         sync._recovery.request(ACCOUNT, 0, forced=True)
-        assert wait_until(lambda: sync._confirmations)
+        assert wait_until(lambda: sync._recovery._requests[ACCOUNT].waits)
         server.held = 4
         assert wait_until(lambda: held(sync) == 4)
         assert idle(sync)
@@ -2094,6 +2094,20 @@ class TestPositionConfirmation:
             server.deal("1")
             assert sum(p.quantity for p in sync._get_local_positions()) == 1
             assert sync._in_unstable_period(server.account)  # Reads stay local.
+
+    def test_smart_sync_answer_with_one_of_two_missed_deals(self, server):
+        """The second deal is not in the answer, so its report still counts."""
+        with PositionSync(server.api, sync_threshold=60) as sync:
+            server.answer = server.status(Status.PartFilled, [("1", 1), ("2", 1)])
+            sync._query_trades(server.account)
+            server.held = 1
+            assert held(sync) == 1
+            sync._executor.submit(lambda: None).result()
+            server.held = 2
+            server.deal("2")
+            assert sum(p.quantity for p in sync._get_local_positions()) == 2
+            assert idle(sync)
+            assert sum(p.quantity for p in sync._get_local_positions()) == 2
 
     def test_margin_sells_missing_from_the_answer_hold_back_cash(self, server, sync):
         """Two margin lots sold, one bought back and one bought in cash."""
