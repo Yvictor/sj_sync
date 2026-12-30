@@ -182,6 +182,8 @@ recovers from this automatically, with nothing to configure:
   earlier reports were skipped, or when a report's order stays unknown.
 - If the server does not show everything yet, it is asked again after 5, 10, 30 and
   60 seconds, then no more. Failed queries are retried with an increasing delay.
+  Only while deals of the same code keep coming and leave its position in doubt does it
+  go on, at most once every 60 seconds, until they stop and the answer is confirmed.
 - Nothing is queried while Shioaji is reconnecting. `list_positions()` then returns
   local positions, and `sync_from_api()` runs once the connection is back.
 - A deal or cancellation seen by both a query and a report is counted once.

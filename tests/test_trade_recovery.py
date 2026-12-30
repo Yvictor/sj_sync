@@ -2055,6 +2055,55 @@ class TestPositionConfirmation:
             assert lots["2330"] == 3
         assert wait_until(lambda: held(sync) == server.held)
 
+    def test_deals_that_stop_while_waiting(self, server, sync, monkeypatch):
+        """The first answer after the last deal is new, so it is asked for again."""
+        monkeypatch.setattr(recovery_module, "WAIT_SECONDS", (0.2,))
+        monkeypatch.setattr(position_sync_module, "POSITION_SETTLE_SECONDS", 0.1)
+        server.held = 3
+        sync._suspect_positions.add(ACCOUNT)
+        sync._last_code_deal[ACCOUNT] = {"2330": time.monotonic() + 0.4}
+        sync._recovery.request(ACCOUNT, 0, forced=True)
+        assert wait_until(lambda: sync._confirmations)
+        server.held = 4
+        assert wait_until(lambda: held(sync) == 4)
+        assert idle(sync)
+        assert not sync._confirmations
+
+    def test_doubt_after_the_last_deal_is_bounded(self, server, sync):
+        answers = iter(range(3, 100))
+        server.api.list_positions.side_effect = lambda **_kwargs: [
+            TestRepeatedDisconnection.row(next(answers), 0, StockOrderCond.Cash)
+        ]
+        sync._confirmations[ACCOUNT] = 3
+        results = [
+            sync._recover_positions(server.account, ACCOUNT, True) for _ in range(4)
+        ]
+        result = recovery_module.RecoveryResult
+        assert results == [result.CONFIRM] * 3 + [result.RECHECK]
+
+    def test_report_after_smart_sync_counts_once(self, server):
+        """Both queries knew the deal before its report came."""
+        with PositionSync(server.api, sync_threshold=60) as sync:
+            server.held = 1
+            server.answer = server.status(Status.PartFilled, [("1", 1)])
+            assert held(sync) == 1
+            sync._executor.submit(lambda: None).result()
+            server.deal("1")
+            assert sum(p.quantity for p in sync._get_local_positions()) == 1
+
+    def test_margin_sells_missing_from_the_answer_hold_back_cash(self, server, sync):
+        """Two margin lots sold, one bought back and one bought in cash."""
+        make = TestRepeatedDisconnection
+        cash, margin = ("2330", True), ("2330", False)
+        sync._stock_positions[ACCOUNT] = sync._build_positions(
+            server.account, [make.row(2, 2, StockOrderCond.MarginTrading)], False
+        )
+        rows = [make.row(3, 2, StockOrderCond.MarginTrading)]
+        rows.append(make.row(1, 0, StockOrderCond.Cash))
+        answer = sync._build_positions(server.account, rows, False)
+        missed = {cash: {("a", "1"): 1}, margin: {("b", "2"): 1, ("c", "3"): -2}}
+        assert sync._half_done(server.account, cash, {cash}, missed, answer)
+
     @pytest.mark.parametrize("behind", [True, False])
     def test_margin_and_short_that_cancel_out(self, server, sync, behind):
         """A margin sell and a short cover leave the net quantity unchanged."""

@@ -50,6 +50,7 @@ class RecoveryResult(Enum):
     DONE = "done"
     RECHECK = "recheck"  # The answer was usable but should be confirmed.
     WAIT = "wait"  # Deals are arriving; ask again shortly.
+    CONFIRM = "confirm"  # Deals stopped arriving; ask once more for the same.
     RETRY = "retry"  # The query failed or could not be applied.
 
 
@@ -350,6 +351,10 @@ class RecoveryScheduler:
                 request.forced = True
                 return
             request.attempts = 0
+            if result is RecoveryResult.CONFIRM:
+                request.due = now + FOLLOW_UP_SECONDS
+                request.forced = True
+                return
             if result is RecoveryResult.WAIT:
                 # Constant trading must not use up the daily query limits.
                 request.due = (
