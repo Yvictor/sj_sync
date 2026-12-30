@@ -1825,11 +1825,9 @@ class PositionSync:
                 for (_account_key, order_id), trade in self._trades.items():
                     order_ids.setdefault(id(trade), set()).add(order_id)
         account_key = self._get_account_key(account)
-        trades = self._all_trades(account_key)
-        if not without:
-            basis = self._offset_basis.__dict__.setdefault("dealt", {})
-            basis[account_key] = self._dealt(account_key, trades)
-        for trade in trades:
+        # A query may change a Trade at any time, so its quantity is read once.
+        dealt: Dict[Tuple, int] = {}
+        for trade in self._all_trades(account_key):
             order = trade.order
             if self._get_account_key(order.account) != self._get_account_key(account):
                 continue
@@ -1841,6 +1839,8 @@ class PositionSync:
                 or quantity <= 0
             ):
                 continue
+            kind = (self._trade_book(trade), order.action, order.order_cond)
+            dealt[kind] = dealt.get(kind, 0) + quantity
             if lot in ("Odd", "IntradayOdd"):
                 key = (trade.contract.code, order.order_cond, order.action)
                 odd[key] = odd.get(key, 0) + quantity
@@ -1865,6 +1865,8 @@ class PositionSync:
             for ts, size in deals:
                 rows.append((ts, trade.contract.code, order, size))
 
+        if not without:
+            self._offset_basis.__dict__.setdefault("dealt", {})[account_key] = dealt
         opened: Dict[Tuple[str, Action], int] = {}
         offsets: Dict[Tuple[str, StockOrderCond, Action], int] = {}
         for _ts, code, order, size in sorted(rows, key=lambda row: row[0]):

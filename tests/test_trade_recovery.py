@@ -2305,6 +2305,32 @@ class TestPositionConfirmation:
             assert sync._stale_offsets[ACCOUNT] == {("2330", False)}
             assert positions["2330", margin].yd_offset_quantity == 0
 
+    def test_a_trade_changed_while_offsets_are_calculated(self, server, monkeypatch):
+        """An older answer hides the deal just as the offsets are calculated."""
+        make, margin = TestRepeatedDisconnection, StockOrderCond.MarginTrading
+        sold = make.filled(server, "1", Action.Sell, margin)
+        rows = [make.row(4, 5, margin)]
+        server.api.list_trades.side_effect = lambda: [sold]
+        server.api.list_positions.side_effect = lambda **_kwargs: list(rows)
+        server.api.update_status.side_effect = lambda *_args, **_kwargs: None
+        with PositionSync(server.api) as sync:
+            right, read = sold.status, position_sync_module.today_quantity
+            behind = server.status(Status.Submitted, [], order_quantity=1)
+
+            def quantity(trade):
+                found = read(trade)
+                sold.status = behind
+                return found
+
+            for first in (right, behind):
+                sold.status = first
+                monkeypatch.setattr(position_sync_module, "today_quantity", quantity)
+                offsets = sync._sum_yd_offsets(server.account)
+                monkeypatch.setattr(position_sync_module, "today_quantity", read)
+                sold.status = right
+                incomplete = sync._incomplete_books(server.account)
+                assert bool(offsets) is not bool(incomplete)
+
     def test_smart_sync_tells_margin_from_short(self, server):
         """After a short sell only: margin 5 and short 1, not margin 4."""
         make = TestRepeatedDisconnection
