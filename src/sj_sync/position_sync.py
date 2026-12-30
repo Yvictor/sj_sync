@@ -1927,13 +1927,16 @@ class PositionSync:
             self._offset_basis.__dict__.setdefault("dealt", {})[account_key] = dealt
         opened: Dict[Tuple[str, Action], int] = {}
         offsets: Dict[Tuple[str, StockOrderCond, Action], int] = {}
-        # Reports show fractions of a second and queries may not. Deals of a second
-        # that has both kinds are only told apart by their number.
-        whole = {row[0] for row in rows if row[0] == row[0] // 1}
+
+        # Reports show fractions of a second and queries may not. Deals of a stock in
+        # a second that has both kinds are only told apart by their number.
+        def second(row: Tuple) -> Tuple:
+            return row[2], row[3].order_cond, row[0] // 1
+
+        whole = {second(row) for row in rows if row[0] == row[0] // 1}
 
         def when(row: Tuple) -> Tuple:
-            second = row[0] // 1
-            return (second if second in whole else row[0], row[1])
+            return (row[0] // 1 if second(row) in whole else row[0], row[1], row[0])
 
         for _ts, _seq, code, order, size in sorted(rows, key=when):
             action, cond = order.action, order.order_cond
@@ -2155,7 +2158,8 @@ class PositionSync:
             self._watch_positions(acc)
             # Reports were missed since the last sync, and the first answers after a
             # new login may not agree yet, even if they show nothing unusual.
-            again |= self._synced_generation.get(account_key, 0) != generation
+            if self._synced_generation.get(account_key, 0) != generation:
+                self._recovery.confirm(account_key)
             self._synced_generation[account_key] = generation
             if again:
                 self._recovery.request(account_key, POSITION_QUIET_SECONDS, True)

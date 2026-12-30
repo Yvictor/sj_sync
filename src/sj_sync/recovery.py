@@ -236,6 +236,19 @@ class RecoveryScheduler:
             self._start()
             self._cond.notify_all()
 
+    def confirm(self, account_key: str) -> None:
+        """Ask for an account to be checked after a sync that the caller made.
+
+        Other reasons may query earlier but do not replace this one.
+        """
+        with self._cond:
+            if self._closed or self._abandoned:
+                return
+            request = self._add(account_key, FOLLOW_UP_SECONDS, True)
+            request.confirm_at = time.monotonic() + FOLLOW_UP_SECONDS
+            self._start()
+            self._cond.notify_all()
+
     def close(self) -> None:
         """Stop the worker, waiting briefly for a running recovery.
 

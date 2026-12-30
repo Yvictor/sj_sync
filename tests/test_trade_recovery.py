@@ -2476,6 +2476,47 @@ class TestPositionConfirmation:
             sync.sync_from_api()
             assert not sync._recovery._requests
 
+    def test_an_earlier_check_does_not_replace_the_one_after_a_login(
+        self, server, monkeypatch
+    ):
+        """The server may need a few seconds to show the missed deals."""
+        monkeypatch.setattr(recovery_module, "FOLLOW_UP_SECONDS", 5.0)
+        server.api.list_positions.side_effect = lambda **_kwargs: []
+        with PositionSync(server.api) as sync:
+            assert idle(sync)
+            started = time.monotonic()
+            sync._recovery.confirm(ACCOUNT)
+            sync._recovery.request(ACCOUNT, 0.0, True)
+            before = server.api.update_status.call_count
+            deadline = started + 3
+            while server.api.update_status.call_count == before:
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            time.sleep(0.2)
+            request = sync._recovery._requests[ACCOUNT]
+            assert request.due - started >= 4.9
+
+    def test_deals_of_another_stock_do_not_blur_the_times(self, server):
+        """The deal numbers of two orders may be the same, but not their times."""
+        make, cash = TestRepeatedDisconnection, StockOrderCond.Cash
+        trades = [
+            make.filled(server, "1", Action.Sell, cash),
+            make.filled(server, "2", Action.Buy, cash),
+            make.filled(server, "3", Action.Buy, cash),
+            make.filled(server, "4", Action.Buy, StockOrderCond.MarginTrading),
+        ]
+        second = float(int(time.time()))
+        for trade, fraction in zip(trades, (0.2, 0.1, 0, 0)):
+            trade.status.deals[0].ts = second + fraction
+            trade.status.deals[0].seq = "101"
+        trades[2].contract = copy.copy(trades[2].contract)
+        trades[2].contract.code = "2317"
+        server.api.list_trades.side_effect = lambda: list(trades)
+        server.api.update_status.side_effect = lambda *_args, **_kwargs: None
+        with PositionSync(server.api) as sync:
+            offsets = sync._sum_yd_offsets(server.account)
+            assert offsets["2330", cash, Action.Sell] == 0
+
     @pytest.mark.parametrize("bought_first", [True, False])
     def test_deals_with_and_without_fractions_of_a_second(self, server, bought_first):
         """A query may round the time of one deal and leave the report's of another."""
