@@ -53,6 +53,7 @@ from .ledger import (
     trade_deals,
     is_past_deal,
     today_quantity,
+    trade_snapshot,
     trading_day,
 )
 from .models import StockPosition, FuturesPosition, AccountDict
@@ -448,7 +449,7 @@ class PositionSync:
         """Return the SDK's list and the orders missing from it as their ID is reused.
 
         If a listed Trade may be the same order as one made from the reports, the
-        one with more deals stands for both.
+        one with more deals stands for both. All are copies that no query changes.
         """
         trades = {id(trade): trade for trade in self.api.list_trades()}
         with self._trade_lock:
@@ -474,7 +475,11 @@ class PositionSync:
                         trades[id(trade)] = trade
                     elif today_quantity(trade) > today_quantity(same[0]):
                         trades[id(same[0])] = trade
-        return [*trades.values(), *self._replaced(account_key)]
+            # Not while a report is being written to one of them.
+            return [
+                trade_snapshot(trade)
+                for trade in (*trades.values(), *self._replaced(account_key))
+            ]
 
     def _tracked(self, key: Tuple[str, str]) -> Optional[Trade]:
         """Return the Trade of a key if it still shows that order."""
@@ -1377,7 +1382,10 @@ class PositionSync:
             if self._position_deals.get(account_key, set()) - known_deals:
                 return None
             tracked = [t for key, t in self._trades.items() if key[0] == account_key]
-            known = self._dealt(account_key, [*tracked, *self._replaced(account_key)])
+            known = self._dealt(
+                account_key,
+                map(trade_snapshot, [*tracked, *self._replaced(account_key)]),
+            )
         return {kind[0] for kind, _quantity in listed.items() ^ known.items()}
 
     def _dealt(self, account_key: str, trades: Iterable[Trade]) -> Dict[Tuple, int]:
@@ -1825,8 +1833,8 @@ class PositionSync:
                 for (_account_key, order_id), trade in self._trades.items():
                     order_ids.setdefault(id(trade), set()).add(order_id)
         account_key = self._get_account_key(account)
-        # A query may change a Trade at any time, so its quantity is read once.
-        dealt: Dict[Tuple, int] = {}
+        dealt: Dict[Tuple, Optional[int]] = {}
+        unclear = set()
         for trade in self._all_trades(account_key):
             order = trade.order
             if self._get_account_key(order.account) != self._get_account_key(account):
@@ -1840,7 +1848,7 @@ class PositionSync:
             ):
                 continue
             kind = (self._trade_book(trade), order.action, order.order_cond)
-            dealt[kind] = dealt.get(kind, 0) + quantity
+            dealt[kind] = (dealt.get(kind) or 0) + quantity
             if lot in ("Odd", "IntradayOdd"):
                 key = (trade.contract.code, order.order_cond, order.action)
                 odd[key] = odd.get(key, 0) + quantity
@@ -1853,9 +1861,12 @@ class PositionSync:
             sizes = [size for _ts, size in deals if isinstance(size, int)]
             if len(sizes) != len(deals) or sum(sizes) != quantity:
                 deals = [(0.0, quantity)]
+                if order.order_cond == StockOrderCond.Cash:
+                    # Which lots it closed depends on when it was filled.
+                    unclear.add(kind)
             elif without:
                 # An order ID can be used again, so the Trade is known by its key.
-                names = order_ids.get(id(trade), {trade.status.id})
+                names = order_ids.get(trade.source, {trade.status.id})
                 deals = [
                     (deal.ts, deal.quantity)
                     for deal in trade_deals(trade)
@@ -1866,6 +1877,8 @@ class PositionSync:
                 rows.append((ts, trade.contract.code, order, size))
 
         if not without:
+            # Never equal to the known quantity, so they are checked again.
+            dealt.update(dict.fromkeys(unclear))
             self._offset_basis.__dict__.setdefault("dealt", {})[account_key] = dealt
         opened: Dict[Tuple[str, Action], int] = {}
         offsets: Dict[Tuple[str, StockOrderCond, Action], int] = {}

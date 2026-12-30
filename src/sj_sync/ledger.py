@@ -2,6 +2,7 @@
 
 import datetime
 import time
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .shioaji_compat import Deal, Status, Trade
@@ -52,6 +53,26 @@ def is_past_deal(deal: Deal) -> bool:
         return False  # Not a time in seconds, so assume it is of today.
     moment = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc)
     return _day_of(moment) < trading_day()
+
+
+def trade_snapshot(trade: Trade) -> Any:
+    """Return a copy of what a Trade shows now.
+
+    Shioaji replaces the status whenever a query returns, so its quantity and its
+    deals must come from the same object.
+    """
+    order, status = trade.order, trade.status
+    deals = status.deals
+    return SimpleNamespace(
+        source=id(trade),
+        order=order,
+        contract=trade.contract,
+        status=SimpleNamespace(
+            id=getattr(status, "id", None),
+            deal_quantity=status.deal_quantity,
+            deals=list(deals) if isinstance(deals, (list, tuple)) else [],
+        ),
+    )
 
 
 def today_quantity(trade: Trade) -> int:

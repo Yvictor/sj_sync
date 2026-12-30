@@ -2314,22 +2314,42 @@ class TestPositionConfirmation:
         server.api.list_positions.side_effect = lambda **_kwargs: list(rows)
         server.api.update_status.side_effect = lambda *_args, **_kwargs: None
         with PositionSync(server.api) as sync:
-            right, read = sold.status, position_sync_module.today_quantity
+            right, read = sold.status, position_sync_module.trade_snapshot
             behind = server.status(Status.Submitted, [], order_quantity=1)
 
-            def quantity(trade):
+            def snapshot(trade):
                 found = read(trade)
                 sold.status = behind
                 return found
 
             for first in (right, behind):
                 sold.status = first
-                monkeypatch.setattr(position_sync_module, "today_quantity", quantity)
+                monkeypatch.setattr(position_sync_module, "trade_snapshot", snapshot)
                 offsets = sync._sum_yd_offsets(server.account)
-                monkeypatch.setattr(position_sync_module, "today_quantity", read)
+                monkeypatch.setattr(position_sync_module, "trade_snapshot", read)
                 sold.status = right
                 incomplete = sync._incomplete_books(server.account)
                 assert bool(offsets) is not bool(incomplete)
+
+    def test_a_buy_without_its_deals_is_checked_again(self, server):
+        """Without the time of the buy it is unclear which lots the sell closed."""
+        make, cash = TestRepeatedDisconnection, StockOrderCond.Cash
+        sold = make.filled(server, "1", Action.Sell, cash)
+        bought = make.filled(server, "2", Action.Buy, cash)
+        now = time.time()
+        sold.status.deals[0].ts, bought.status.deals[0].ts = now - 2, now - 1
+        rows = [make.row(5, 5, cash)]
+        server.api.list_trades.side_effect = lambda: [sold, bought]
+        server.api.list_positions.side_effect = lambda **_kwargs: list(rows)
+        server.api.update_status.side_effect = lambda *_args, **_kwargs: None
+        with PositionSync(server.api) as sync:
+            key, deals = ("2330", cash, Action.Sell), bought.status.deals
+            assert sync._sum_yd_offsets(server.account)[key] == 1
+            assert sync._incomplete_books(server.account) == set()
+            bought.status.deals = []
+            assert sync._sum_yd_offsets(server.account)[key] == 0
+            bought.status.deals = deals
+            assert sync._incomplete_books(server.account) == {("2330", True)}
 
     def test_smart_sync_tells_margin_from_short(self, server):
         """After a short sell only: margin 5 and short 1, not margin 4."""
