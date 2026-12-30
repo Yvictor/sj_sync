@@ -95,6 +95,9 @@ FIRST_TIMEOUT_MS = 5000
 GAP_CONFIRMATIONS = 2
 
 Deals = set[Tuple[str, str]]
+# Cash lots of a stock never mix with its margin and short ones: (code, is cash).
+Book = Tuple[str, bool]
+MissedDeals = Dict[Book, Dict[Tuple[str, str], int]]
 Positions = Union[
     Dict[Tuple[str, StockOrderCond], StockPosition], Dict[str, FuturesPosition]
 ]
@@ -176,7 +179,7 @@ class PositionSync:
         # An answer that no known deal explains, waiting to be confirmed.
         self._unconfirmed_positions: Dict[str, Positions] = {}
         # Stocks whose yesterday offsets came from an incomplete list of Trades.
-        self._stale_offsets: Dict[str, Set[str]] = {}
+        self._stale_offsets: Dict[str, Set[Book]] = {}
         self._unexplained_until: Dict[str, float] = {}
         self._position_wait_since: Dict[str, float] = {}
         # What is known about each order, and older objects a user may still hold.
@@ -1073,11 +1076,11 @@ class PositionSync:
             self._position_wait_since.pop(account_key, None)
             missed = known - self._position_deals.get(account_key, set())
             missed_deals = self._missed_deals(account_key, missed)
-            changed = self._changed_codes(account, positions)
+            changed = self._changed_books(account, positions)
             explained = self._explained(account, missed_deals, positions) & changed
             self._take_answer(account, explained, positions, missed_deals)
             changed -= explained
-            answer = {k: p for k, p in positions.items() if p.code in changed}
+            answer = {k: p for k, p in positions.items() if self._book(p) in changed}
             unconfirmed = self._unconfirmed_positions.pop(account_key, None)
             if not changed:
                 if explained:
@@ -1099,11 +1102,19 @@ class PositionSync:
                 self._unconfirmed_positions[account_key] = answer
         return RecoveryResult.RECHECK
 
-    def _missed_deals(
-        self, account_key: str, missed: Deals
-    ) -> Dict[str, Dict[Tuple[str, str], int]]:
-        """Return the signed quantity of each missed deal, by code."""
-        result: Dict[str, Dict[Tuple[str, str], int]] = {}
+    @staticmethod
+    def _book(position: Union[StockPosition, FuturesPosition]) -> Book:
+        """Return what a position is checked and replaced together with."""
+        return position.code, getattr(position, "cond", None) == StockOrderCond.Cash
+
+    @staticmethod
+    def _trade_book(trade: Trade) -> Book:
+        cond = getattr(trade.order, "order_cond", None)
+        return trade.contract.code, cond == StockOrderCond.Cash
+
+    def _missed_deals(self, account_key: str, missed: Deals) -> MissedDeals:
+        """Return the signed quantity of each missed deal, by book."""
+        result: MissedDeals = {}
         with self._trade_lock:
             for order_id, seq in missed:
                 key = (account_key, order_id)
@@ -1111,16 +1122,19 @@ class PositionSync:
                 if trade is None or ledger is None or seq not in ledger.deals:
                     continue
                 sign = 1 if trade.order.action == Action.Buy else -1
-                deals = result.setdefault(trade.contract.code, {})
+                deals = result.setdefault(self._trade_book(trade), {})
                 deals[order_id, seq] = sign * ledger.deals[seq].quantity
         return result
 
-    def _changed_codes(self, account: Account, positions: Positions) -> Set[str]:
-        """Return the codes whose rows differ from the answer, ignoring offsets."""
+    def _changed_books(self, account: Account, positions: Positions) -> Set[Book]:
+        """Return the books whose rows differ from the answer, ignoring offsets."""
+
+        def yesterday(position: Union[StockPosition, FuturesPosition]) -> int:
+            return getattr(position, "yd_quantity", 0)
 
         def rows(items: Positions) -> Set[Tuple]:
             return {
-                (p.code, key, p.direction, p.quantity, getattr(p, "yd_quantity", 0))
+                (self._book(p), key, p.direction, p.quantity, yesterday(p))
                 for key, p in items.items()
             }
 
@@ -1131,34 +1145,34 @@ class PositionSync:
     def _explained(
         self,
         account: Account,
-        missed_deals: Dict[str, Dict[Tuple[str, str], int]],
+        missed_deals: MissedDeals,
         positions: Positions,
-    ) -> Set[str]:
-        """Return the codes whose missed deals turn local positions into the answer."""
+    ) -> Set[Book]:
+        """Return the books whose missed deals turn local positions into the answer."""
 
-        def net(items: Positions, code: str) -> int:
+        def net(items: Positions, book: Book) -> int:
             return sum(
                 p.quantity if p.direction == Action.Buy else -p.quantity
                 for p in items.values()
-                if p.code == code
+                if self._book(p) == book
             )
 
         local = self._local_positions(account)
         return {
-            code
-            for code, deals in missed_deals.items()
-            if net(local, code) + sum(deals.values()) == net(positions, code)
+            book
+            for book, deals in missed_deals.items()
+            if net(local, book) + sum(deals.values()) == net(positions, book)
         }
 
     def _take_answer(
         self,
         account: Account,
-        codes: Set[str],
+        books: Set[Book],
         positions: Positions,
-        missed_deals: Dict[str, Dict[Tuple[str, str], int]],
+        missed_deals: MissedDeals,
     ) -> None:
-        """Replace the local positions of these codes only."""
-        if self._closed or not codes:
+        """Replace the local positions of these books only."""
+        if self._closed or not books:
             return
         account_key = self._get_account_key(account)
         merged = {
@@ -1168,16 +1182,16 @@ class PositionSync:
                 (positions, True),
             )
             for key, position in items.items()
-            if (position.code in codes) is taken
+            if (self._book(position) in books) is taken
         }
-        self._note_stale_offsets(account, codes)
+        self._note_stale_offsets(account, books)
         applied = set(self._position_deals.get(account_key, set()))
-        for code in codes:
-            applied.update(missed_deals.get(code, {}))
+        for book in books:
+            applied.update(missed_deals.get(book, {}))
         self._replace_positions(account, cast(Positions, merged), applied)
 
-    def _incomplete_codes(self, account: Account) -> Optional[Set[str]]:
-        """Return the stocks for which the SDK's own list lacks known deals.
+    def _incomplete_books(self, account: Account) -> Optional[Set[Book]]:
+        """Return the books for which the SDK's own list lacks known deals.
 
         Offsets of an answer are calculated from that list. A deal that was reported
         may be missing from it until the next query. None means it could be any.
@@ -1189,7 +1203,7 @@ class PositionSync:
             for trade in trades:
                 order, quantity = trade.order, trade.status.deal_quantity
                 if quantity and self._get_account_key(order.account) == account_key:
-                    kind = (trade.contract.code, order.action, order.order_cond)
+                    kind = (self._trade_book(trade), order.action, order.order_cond)
                     total[kind] = total.get(kind, 0) + quantity
             return total
 
@@ -1204,72 +1218,79 @@ class PositionSync:
             )
         return {kind[0] for kind, _quantity in listed.items() ^ known.items()}
 
-    def _note_stale_offsets(self, account: Account, codes: Set[str]) -> None:
-        """Remember which of these codes just got offsets that may be wrong."""
+    def _note_stale_offsets(self, account: Account, books: Set[Book]) -> None:
+        """Remember which of these books just got offsets that may be wrong."""
         if account.account_type != AccountType.Stock:
             return
-        incomplete = self._incomplete_codes(account)
+        incomplete = self._incomplete_books(account)
         stale = self._stale_offsets.setdefault(self._get_account_key(account), set())
-        stale -= codes
-        stale |= codes if incomplete is None else codes & incomplete
+        stale -= books
+        stale |= books if incomplete is None else books & incomplete
 
     def _repair_offsets(
         self,
         account: Account,
-        missed_deals: Dict[str, Dict[Tuple[str, str], int]],
+        missed_deals: MissedDeals,
         positions: Positions,
         final: bool = False,
     ) -> Deals:
         """Take over what deals closed of yesterday's lots.
 
-        The quantities already agree. Each stock is checked on its own: yesterday's
+        The quantities already agree. Each book is checked on its own: yesterday's
         lots plus today's deals must give the answer. Returns the deals now covered.
         """
         account_key = self._get_account_key(account)
-        stale = self._stale_offsets.get(account_key, set())
-        codes = {*missed_deals, *stale}
-        if not codes or account.account_type != AccountType.Stock:
+        if account.account_type != AccountType.Stock:
+            # Futures have no yesterday's lots. Deals that cancel out changed nothing.
+            even = [deals for deals in missed_deals.values() if not sum(deals.values())]
+            covered = {deal for deals in even for deal in deals}
+            self._position_deals.setdefault(account_key, set()).update(covered)
+            return covered
+        books = {*missed_deals, *self._stale_offsets.get(account_key, set())}
+        if not books:
             return set()
-        incomplete = self._incomplete_codes(account)
+        incomplete = self._incomplete_books(account)
         if incomplete is None:
             return set()
         answer = cast(Dict[Tuple[str, StockOrderCond], StockPosition], positions)
-        opened: Dict[str, int] = {}
+        opened: Dict[Book, int] = {}
         for position in answer.values():
-            sign = 1 if position.direction == Action.Buy else -1
-            opened[position.code] = opened.get(position.code, 0) + sign * (
+            book, sign = self._book(position), -1
+            if position.direction == Action.Buy:
+                sign = 1
+            opened[book] = opened.get(book, 0) + sign * (
                 position.quantity - position.yd_quantity
             )
         held = set(opened)
-        net = dict.fromkeys(codes, 0)
+        net = dict.fromkeys(books, 0)
         with self._trade_lock:
             for key, trade in self._trades.items():
-                code, order = trade.contract.code, trade.order
-                if key[0] != account_key or code not in codes:
+                if key[0] != account_key or self._trade_book(trade) not in books:
                     continue
+                book, order = self._trade_book(trade), trade.order
                 quantity = trade.status.deal_quantity
                 if order.action != Action.Buy:
                     quantity = -quantity
-                net[code] += quantity
+                net[book] += quantity
                 # Margin sells and short covers only close yesterday's lots. Once all
                 # are closed the answer has no row that tells how many there were.
-                if (code, order.order_cond) not in answer and (
+                if (book[0], order.order_cond) not in answer and (
                     order.order_cond,
                     order.action,
                 ) in (
                     (StockOrderCond.MarginTrading, Action.Sell),
                     (StockOrderCond.ShortSelling, Action.Buy),
                 ):
-                    opened[code] = opened.get(code, 0) + quantity
-        # A stock that was closed out is missing from the answer. So is one whose
+                    opened[book] = opened.get(book, 0) + quantity
+        # A book that was closed out is missing from the answer. So is one whose
         # deals the server does not show yet; only the last answer decides.
         right = {
-            code
-            for code in codes - incomplete
-            if net[code] == opened.get(code, 0) or (final and code not in held)
+            book
+            for book in books - incomplete
+            if net[book] == opened.get(book, 0) or (final and book not in held)
         }
         self._take_answer(account, right, positions, missed_deals)
-        return {deal for code in right for deal in missed_deals.get(code, {})}
+        return {deal for book in right for deal in missed_deals.get(book, {})}
 
     def _position_version(self, account_key: str) -> Tuple[int, int]:
         """Return a value that changes when a running position query is outdated."""
@@ -1448,7 +1469,7 @@ class PositionSync:
                     explained = self._explained(account, missed_deals, positions)
                     if missed and (
                         first
-                        or self._changed_codes(account, positions) - explained
+                        or self._changed_books(account, positions) - explained
                         or set(missed_deals) - explained
                     ):
                         # The answer may be older than these deals.
@@ -1458,7 +1479,7 @@ class PositionSync:
                         )
                     if self._live_trade_sync_enabled:
                         self._note_stale_offsets(
-                            account, {p.code for p in positions.values()}
+                            account, {self._book(p) for p in positions.values()}
                         )
                     self._replace_positions(account, positions, known_deals)
                     logger.info(f"Synced positions from API for account {account_key}")
@@ -2000,7 +2021,7 @@ class PositionSync:
         with self._positions_lock:
             if version != self._position_version(account_key):
                 logger.info("Positions changed since the API query; keeping local ones")
-            elif self._changed_codes(account, positions):
+            elif self._changed_books(account, positions):
                 logger.warning(f"Local positions of {account_key} differed from API")
                 self._replace_positions(account, positions, known_deals)
 

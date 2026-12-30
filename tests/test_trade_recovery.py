@@ -960,7 +960,7 @@ class TestRepeatedDisconnection:
         )
         sync._trades = {(ACCOUNT, "order-9"): sold}
         sync._ledgers = {}
-        missed = {"2317": {("order-9", "9"): -1}}
+        missed = {("2317", True): {("order-9", "9"): -1}}
         # Reported, but not in the list that the answer's offsets came from.
         server.api.list_trades.side_effect = lambda: []
         assert sync._repair_offsets(account, missed, answer) == set()
@@ -981,11 +981,61 @@ class TestRepeatedDisconnection:
         assert sync._repair_offsets(account, missed, {}) == set()
         assert sync._repair_offsets(account, missed, {}, True) == {("order-9", "9")}
 
+    def test_cash_and_margin_of_one_stock_are_repaired_apart(self, server, sync):
+        """Cash that was closed out does not hold back the margin lots."""
+        account = server.account
+
+        def lots(offset):
+            return StockPosition(
+                code="2330",
+                direction=Action.Buy,
+                quantity=2,
+                yd_quantity=2,
+                yd_offset_quantity=offset,
+                cond=StockOrderCond.MarginTrading,
+            )
+
+        def sold(number, action, cond):
+            order = SimpleNamespace(action=action, account=account, order_cond=cond)
+            return SimpleNamespace(
+                order=order,
+                contract=SimpleNamespace(code="2330"),
+                status=server.status(Status.Filled, [(number, 1)]),
+            )
+
+        margin = StockOrderCond.MarginTrading
+        trades = {
+            "1": sold("1", Action.Sell, StockOrderCond.Cash),
+            "2": sold("2", Action.Sell, margin),
+            "3": sold("3", Action.Buy, margin),
+        }
+        sync._trades = {(ACCOUNT, number): t for number, t in trades.items()}
+        sync._ledgers = {}
+        sync._position_deals[ACCOUNT] = {("1", "1")}
+        sync._stock_positions[ACCOUNT] = {("2330", margin): lots(0)}
+        server.api.list_trades.side_effect = lambda: list(trades.values())
+        missed = {("2330", False): {("2", "2"): -1, ("3", "3"): 1}}
+        covered = sync._repair_offsets(account, missed, {("2330", margin): lots(1)})
+        assert covered == {("2", "2"), ("3", "3")}
+        assert sync._stock_positions[ACCOUNT]["2330", margin].yd_offset_quantity == 1
+
+    def test_missed_futures_deals_that_cancel_out_are_done(self, server, sync):
+        """They change no position, so nothing is left to ask for."""
+        account = SimpleNamespace(
+            **{**vars(server.account), "account_type": AccountType.Future}
+        )
+        even = {("TXFA7", False): {("1", "1"): 2, ("2", "2"): -2}}
+        assert sync._repair_offsets(account, even, {}) == {("1", "1"), ("2", "2")}
+        behind = {("TXFA7", False): {("3", "3"): 1}}
+        assert sync._repair_offsets(account, behind, {}) == set()
+
+    @pytest.mark.parametrize("mixed", [False, True])
     @pytest.mark.parametrize("seed", [0, 1, 2, 3, 4, 125])
-    def test_random_stocks_and_disconnections(self, server, network, seed):
+    def test_random_stocks_and_disconnections(self, server, network, seed, mixed):
         """Three stocks, every order condition, and reports lost at random.
 
-        Deals also arrive while a query is running, so its answer lacks them.
+        Deals also arrive while a query is running, so its answer lacks them. When
+        mixed, every stock may be held in cash and on margin at once.
         """
         cash, margin, short = (
             StockOrderCond.Cash,
@@ -994,10 +1044,11 @@ class TestRepeatedDisconnection:
         )
         generator = random.Random(seed)
         codes = ("2330", "2317", "2303")
+        kinds = [(cash, margin, short)] if mixed else [(cash,), (margin, short)]
         yesterday = {
             (code, cond): generator.randint(0, 3)
             for code in codes
-            for cond in (generator.choice([(cash,), (margin, short)]))
+            for cond in generator.choice(kinds)
         }
         new = dict.fromkeys(yesterday, 0)
         old = dict(yesterday)
