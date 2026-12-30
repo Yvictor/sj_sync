@@ -963,8 +963,10 @@ class TestRepeatedDisconnection:
         missed = {("2317", True): {("order-9", "9"): -1}}
         # Reported, but not in the list that the answer's offsets came from.
         server.api.list_trades.side_effect = lambda: []
+        sync._sum_yd_offsets(server.account)
         assert sync._repair_offsets(account, missed, answer) == set()
         server.api.list_trades.side_effect = lambda: [sold]
+        sync._sum_yd_offsets(server.account)
         assert sync._repair_offsets(account, missed, answer) == {("order-9", "9")}
         local = sync._stock_positions[ACCOUNT]
         assert local[margin].yd_offset_quantity == 1
@@ -975,11 +977,14 @@ class TestRepeatedDisconnection:
         extra[0].order.account = extra[1].order.account = account
         for number, trade in enumerate(extra):
             sync._trades[ACCOUNT, f"extra-{number}"] = trade
+        sync._sum_yd_offsets(server.account)
         assert sync._repair_offsets(account, missed, answer) == set()
         # Without a row it was closed out, or the answer is behind.
         sync._trades = {(ACCOUNT, "order-9"): sold}
         sync._stock_positions[ACCOUNT] = {}
+        sync._sum_yd_offsets(server.account)
         assert sync._repair_offsets(account, missed, {}) == set()
+        sync._sum_yd_offsets(server.account)
         assert sync._repair_offsets(account, missed, {}, True) == {("order-9", "9")}
 
     def test_cash_and_margin_of_one_stock_are_repaired_apart(self, server, sync):
@@ -1016,6 +1021,7 @@ class TestRepeatedDisconnection:
         sync._stock_positions[ACCOUNT] = {("2330", margin): lots(0)}
         server.api.list_trades.side_effect = lambda: list(trades.values())
         missed = {("2330", False): {("2", "2"): -1, ("3", "3"): 1}}
+        sync._sum_yd_offsets(server.account)
         covered = sync._repair_offsets(account, missed, {("2330", margin): lots(1)})
         assert covered == {("2", "2"), ("3", "3")}
         assert sync._stock_positions[ACCOUNT]["2330", margin].yd_offset_quantity == 1
@@ -1026,8 +1032,10 @@ class TestRepeatedDisconnection:
             **{**vars(server.account), "account_type": AccountType.Future}
         )
         even = {("TXFA7", False): {("1", "1"): 2, ("2", "2"): -2}}
+        sync._sum_yd_offsets(server.account)
         assert sync._repair_offsets(account, even, {}) == {("1", "1"), ("2", "2")}
         behind = {("TXFA7", False): {("3", "3"): 1}}
+        sync._sum_yd_offsets(server.account)
         assert sync._repair_offsets(account, behind, {}) == set()
 
     @staticmethod
@@ -2267,6 +2275,8 @@ class TestPositionConfirmation:
             trades[:] = [native]
             sync._refresh_trade_references()
             assert len(sync._trades) == 2
+            offsets = sync._sum_yd_offsets(server.account)
+            assert offsets == {("2330", margin, Action.Sell): 1}
             native.order.ordno = reported.order.ordno
             native.status = server.status(Status.Filled, [], order_quantity=1)
             native.status.id, native.status.deals = native.order.id, [deal]
@@ -2278,6 +2288,22 @@ class TestPositionConfirmation:
             assert len(sync._trades) == 1
             local = sync._stock_positions[ACCOUNT]["2330", margin]
             assert (local.quantity, local.yd_offset_quantity) == (4, 1)
+
+    def test_offsets_are_checked_against_the_deals_they_came_from(self, server):
+        """The list may get right after the offsets were calculated from it."""
+        make, margin = TestRepeatedDisconnection, StockOrderCond.MarginTrading
+        sold = make.filled(server, "1", Action.Sell, margin)
+        trades, rows = [], [make.row(4, 5, margin)]
+        server.api.list_trades.side_effect = lambda: list(trades)
+        server.api.list_positions.side_effect = lambda **_kwargs: list(rows)
+        server.api.update_status.side_effect = lambda *_args, **_kwargs: None
+        with PositionSync(server.api) as sync:
+            positions = sync._build_positions(server.account, rows, False)
+            trades.append(sold)
+            sync._refresh_trade_references()
+            sync._note_stale_offsets(server.account, {("2330", False)})
+            assert sync._stale_offsets[ACCOUNT] == {("2330", False)}
+            assert positions["2330", margin].yd_offset_quantity == 0
 
     def test_smart_sync_tells_margin_from_short(self, server):
         """After a short sell only: margin 5 and short 1, not margin 4."""
@@ -2371,6 +2397,7 @@ class TestPositionConfirmation:
         answer = {("2330", cond): lots(cond, left) for cond in (margin, short)}
         sync._stock_positions[ACCOUNT] = copy.deepcopy(answer)
         missed = {("2330", False): {("order-1", "1"): -1, ("order-2", "2"): 1}}
+        sync._sum_yd_offsets(server.account)
         covered = sync._repair_offsets(server.account, missed, answer)
         assert bool(covered) is not behind
 

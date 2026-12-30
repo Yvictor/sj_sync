@@ -205,6 +205,7 @@ class PositionSync:
         self._recovery_available = True
         self._recovery_failures: Dict[str, int] = {}
         self._unanswered = threading.local()  # Queries of each thread.
+        self._offset_basis = threading.local()  # Deals its last offsets came from.
         # What is known about each order, kept when Shioaji reuses its Trade.
         self._order_facts: Dict[Tuple[str, str], Any] = {}
         self._replaced_trades: Dict[Tuple[str, str], Any] = {}
@@ -444,26 +445,36 @@ class PositionSync:
             ]
 
     def _all_trades(self, account_key: str) -> List[Any]:
-        """Return the SDK's list and the orders missing from it as their ID is reused."""
-        listed = list(self.api.list_trades())
-        objects = {id(trade) for trade in listed}
-        unlisted = []
+        """Return the SDK's list and the orders missing from it as their ID is reused.
+
+        If a listed Trade may be the same order as one made from the reports, the
+        one with more deals stands for both.
+        """
+        trades = {id(trade): trade for trade in self.api.list_trades()}
         with self._trade_lock:
-            for base, keys in self._order_keys.items():
-                if base[0] != account_key or len(keys) < 2:
-                    continue
-                shown = [
-                    self._identity_of(t) for t in listed if self._base_key(t) == base
-                ]
-                unlisted += [
-                    self._trades[key]
-                    for key in keys
-                    if key in self._trades
-                    and id(self._trades[key]) not in objects
-                    # It may still be the same order as a listed one.
-                    and all(self._identities[key].conflicts(other) for other in shown)
-                ]
-        return [*listed, *unlisted, *self._replaced(account_key)]
+            shared = {
+                base: keys
+                for base, keys in self._order_keys.items()
+                if base[0] == account_key and len(keys) > 1
+            }
+            listed: Dict[Tuple[str, str], List[Trade]] = {}
+            for trade in trades.values() if shared else ():
+                listed.setdefault(self._base_key(trade), []).append(trade)
+            for base, keys in shared.items():
+                for key in keys:
+                    trade = self._trades.get(key)
+                    if trade is None or id(trade) in trades:
+                        continue
+                    same = [
+                        other
+                        for other in listed.get(base, ())
+                        if not self._identities[key].conflicts(self._identity_of(other))
+                    ]
+                    if not same:
+                        trades[id(trade)] = trade
+                    elif today_quantity(trade) > today_quantity(same[0]):
+                        trades[id(same[0])] = trade
+        return [*trades.values(), *self._replaced(account_key)]
 
     def _tracked(self, key: Tuple[str, str]) -> Optional[Trade]:
         """Return the Trade of a key if it still shows that order."""
@@ -1353,16 +1364,10 @@ class PositionSync:
         """
         account_key = self._get_account_key(account)
 
-        def dealt(trades: Iterable[Trade]) -> Dict[Tuple, int]:
-            total: Dict[Tuple, int] = {}
-            for trade in trades:
-                order, quantity = trade.order, today_quantity(trade)
-                if quantity and self._get_account_key(order.account) == account_key:
-                    kind = (self._trade_book(trade), order.action, order.order_cond)
-                    total[kind] = total.get(kind, 0) + quantity
-            return total
-
-        listed = dealt(self._all_trades(account_key))
+        # What the offsets were calculated from, as the list may be right by now.
+        listed = getattr(self._offset_basis, "dealt", {}).get(account_key)
+        if listed is None:
+            listed = self._dealt(account_key, self._all_trades(account_key))
         with self._trade_lock:
             known_deals = self._known_deals(account_key) | {
                 (trade.status.id, deal_seq(deal.seq))
@@ -1372,8 +1377,22 @@ class PositionSync:
             if self._position_deals.get(account_key, set()) - known_deals:
                 return None
             tracked = [t for key, t in self._trades.items() if key[0] == account_key]
-            known = dealt([*tracked, *self._replaced(account_key)])
+            known = self._dealt(account_key, [*tracked, *self._replaced(account_key)])
         return {kind[0] for kind, _quantity in listed.items() ^ known.items()}
+
+    def _dealt(self, account_key: str, trades: Iterable[Trade]) -> Dict[Tuple, int]:
+        """Return today's filled quantity of an account by book, side and condition."""
+        total: Dict[Tuple, int] = {}
+        for trade in trades:
+            order, quantity = trade.order, today_quantity(trade)
+            if (
+                quantity
+                and hasattr(order, "order_cond")
+                and self._get_account_key(order.account) == account_key
+            ):
+                kind = (self._trade_book(trade), order.action, order.order_cond)
+                total[kind] = total.get(kind, 0) + quantity
+        return total
 
     def _note_stale_offsets(self, account: Account, books: Set[Book]) -> None:
         """Remember which of these books just got offsets that may be wrong."""
@@ -1805,7 +1824,12 @@ class PositionSync:
             with self._trade_lock:
                 for (_account_key, order_id), trade in self._trades.items():
                     order_ids.setdefault(id(trade), set()).add(order_id)
-        for trade in self._all_trades(self._get_account_key(account)):
+        account_key = self._get_account_key(account)
+        trades = self._all_trades(account_key)
+        if not without:
+            basis = self._offset_basis.__dict__.setdefault("dealt", {})
+            basis[account_key] = self._dealt(account_key, trades)
+        for trade in trades:
             order = trade.order
             if self._get_account_key(order.account) != self._get_account_key(account):
                 continue
