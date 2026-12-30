@@ -1,0 +1,7 @@
+codecov:
+  notify:
+    # The first report comes from a Shioaji version that skips the live Trade tests.
+    # Wait for the ones of 1.2.9 and 1.3.3 before judging the coverage.
+    after_n_builds: 3
+comment:
+  after_n_builds: 3

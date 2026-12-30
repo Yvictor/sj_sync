@@ -2130,12 +2130,35 @@ class TestPositionConfirmation:
 
     @pytest.mark.parametrize(
         "deals, moved, count",
-        [([1, 1], 1, 1), ([1, 1], 2, 2), ([1, 1], 3, None), ([2, -1, 1], 2, None)],
+        [([1, 1], 1, 1), ([1, 1], 2, 2), ([1, 1], 3, None), ([2, -1, 1], 2, 3)],
     )
     def test_oldest_deals(self, deals, moved, count):
         items = {("order", str(n)): quantity for n, quantity in enumerate(deals)}
         found = PositionSync._oldest_deals(items, moved)
         assert (None if found is None else len(found)) == count
+
+    def test_smart_sync_with_one_of_two_missed_margin_sells(self, server):
+        """The second sell must not use up yesterday's lots twice."""
+        make, margin = TestRepeatedDisconnection, StockOrderCond.MarginTrading
+        trades, rows = [], [make.row(2, 2, margin)]
+        server.api.list_trades.side_effect = lambda: list(trades)
+        server.api.list_positions.side_effect = lambda **_kwargs: list(rows)
+        server.api.update_status.side_effect = lambda *_args, **_kwargs: None
+        with PositionSync(server.api, sync_threshold=60) as sync:
+            sold = [make.filled(server, n, Action.Sell, margin) for n in "12"]
+            trades += sold
+            sync._query_trades(server.account)
+            rows[:] = [make.row(1, 2, margin)]
+            sync.list_positions()
+            sync._executor.submit(lambda: None).result()
+            local = sync._stock_positions[ACCOUNT]["2330", margin]
+            assert (local.quantity, local.yd_offset_quantity) == (1, 1)
+            assert sync._position_deals[ACCOUNT] == {("order-1", "1")}
+            rows.clear()
+            sync._count_missed_deals(server.account, {("order-2", "2"): -1})
+            assert not sync._stock_positions[ACCOUNT]
+            assert idle(sync)
+            assert not sync._stock_positions[ACCOUNT]
 
     def test_margin_sells_missing_from_the_answer_hold_back_cash(self, server, sync):
         """Two margin lots sold, one bought back and one bought in cash."""

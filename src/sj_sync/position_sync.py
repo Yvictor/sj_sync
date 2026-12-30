@@ -2149,8 +2149,8 @@ class PositionSync:
                 covered: MissedDeals = {}
                 books = set()
                 for book in changed:
-                    # The answer has the oldest of the missed deals, if any. Which
-                    # ones must be certain, as the others are still to be counted.
+                    # The answer has the oldest of the missed deals, if any. The
+                    # others are still to be counted when their reports come.
                     contained = self._oldest_deals(
                         missed_deals.get(book, {}),
                         self._moved(account, book, positions),
@@ -2167,7 +2167,15 @@ class PositionSync:
                         account, book, books, missed_deals, positions
                     )
                 }
-                self._take_answer(account, books, positions, covered)
+                # Its offsets would include all deals, so count some of them instead.
+                partial = {
+                    book
+                    for book in books
+                    if len(covered.get(book, {})) < len(missed_deals.get(book, {}))
+                }
+                self._take_answer(account, books - partial, positions, covered)
+                for book in partial:
+                    self._count_missed_deals(account, covered[book])
                 done = {deal for book in books for deal in covered.get(book, {})}
                 if changed - books or missed - done:
                     self._suspect_positions.add(account_key)
@@ -2179,13 +2187,42 @@ class PositionSync:
     def _oldest_deals(
         deals: Dict[Tuple[str, str], int], moved: int
     ) -> Optional[Dict[Tuple[str, str], int]]:
-        """Return the oldest deals that add up to ``moved``, or None if unclear."""
-        items, total, matches = list(deals.items()), 0, []
-        for count, (_deal, quantity) in enumerate(items, 1):
+        """Return the oldest deals that add up to ``moved``, or None if there are none.
+
+        If several do, the most are taken: those in between cancel out, so the lots
+        are right whether or not the answer had them.
+        """
+        items, total, count = list(deals.items()), 0, 0
+        for number, (_deal, quantity) in enumerate(items, 1):
             total += quantity
             if total == moved:
-                matches.append(count)
-        return dict(items[: matches[0]]) if len(matches) == 1 else None
+                count = number
+        return dict(items[:count]) if count else None
+
+    def _count_missed_deals(
+        self, account: Account, deals: Dict[Tuple[str, str], int]
+    ) -> None:
+        """Apply missed deals to the local positions as their reports would."""
+        account_key = self._get_account_key(account)
+        with self._trade_lock:
+            trades = [
+                (self._trades[account_key, order_id], abs(quantity))
+                for (order_id, _seq), quantity in deals.items()
+            ]
+        for trade, quantity in trades:
+            code, action = (
+                trade.contract.code,
+                self._normalize_direction(cast(str, trade.order.action)),
+            )
+            if account.account_type == AccountType.Stock:
+                cond = self._normalize_cond(trade.order.order_cond)
+                self._update_stock_position(account, code, action, quantity, 0.0, cond)
+            else:
+                self._update_futures_position(account, code, action, quantity, 0.0)
+        self._position_deals.setdefault(account_key, set()).update(deals)
+        self._position_revisions[account_key] = (
+            self._position_revisions.get(account_key, 0) + 1
+        )
 
     def _convert_api_positions(
         self, api_positions, account: Account
