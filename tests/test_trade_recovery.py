@@ -2496,6 +2496,41 @@ class TestPositionConfirmation:
             request = sync._recovery._requests[ACCOUNT]
             assert request.due - started >= 4.9
 
+    def test_a_sync_without_an_answer_is_followed_up(self, server, monkeypatch):
+        """The first answer after a timeout may still be behind."""
+        monkeypatch.setattr(recovery_module, "FOLLOW_UP_SECONDS", 1.0)
+        monkeypatch.setattr(position_sync_module, "POSITION_QUIET_SECONDS", 0.05)
+        server.api.list_positions.side_effect = lambda **_kwargs: []
+        with PositionSync(server.api) as sync:
+            assert idle(sync)
+            answers = []
+
+            def update_status(*_args, **_kwargs):
+                answers.append(time.monotonic())
+                if len(answers) == 1:
+                    raise TimeoutError("no answer")
+
+            server.api.update_status.side_effect = update_status
+            sync.sync_from_api()
+            assert idle(sync)
+            assert len(answers) >= 3
+            assert answers[-1] - answers[1] >= 0.9
+
+    @pytest.mark.parametrize("same_second", [True, False])
+    def test_a_query_keeps_the_exact_time_of_a_report(self, server, sync, same_second):
+        make, cash = TestRepeatedDisconnection, StockOrderCond.Cash
+        trade = make.filled(server, "1", Action.Sell, cash)
+        ledger = position_sync_module.TradeLedger(trade)
+        ledger.absorb(trade)
+        exact = trade.status.deals[0]
+        exact.ts = 1.8e9 + 0.25
+        answer = copy.copy(exact)
+        answer.ts = 1.8e9 if same_second else 1.8e9 + 1
+        trade.status.deals = [answer]
+        ledger.absorb(trade)
+        ledger.write(trade)
+        assert trade.status.deals[0].ts == (exact.ts if same_second else answer.ts)
+
     def test_deals_of_another_stock_do_not_blur_the_times(self, server):
         """The deal numbers of two orders may be the same, but not their times."""
         make, cash = TestRepeatedDisconnection, StockOrderCond.Cash

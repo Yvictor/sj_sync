@@ -224,15 +224,23 @@ class RecoveryScheduler:
                 self._start()
                 self._cond.notify_all()
 
-    def request(self, account_key: str, delay: float, forced: bool = False) -> None:
+    def request(
+        self,
+        account_key: str,
+        delay: float,
+        forced: bool = False,
+        follow_up: bool = False,
+    ) -> None:
         """Ask for an account to be recovered after ``delay`` seconds.
 
         Unless forced, the recovery is skipped if it is no longer needed by then.
+        With ``follow_up`` the first answer is checked once more later.
         """
         with self._cond:
             if self._closed or self._abandoned:
                 return
-            self._add(account_key, delay, forced)
+            request = self._add(account_key, delay, forced)
+            request.follow_up |= follow_up
             self._start()
             self._cond.notify_all()
 

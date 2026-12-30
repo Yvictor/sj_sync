@@ -239,12 +239,27 @@ class TradeLedger:
         self._answer = None
         return unclear
 
+    @staticmethod
+    def _finer(queried: Deal, reported: Optional[Deal]) -> Deal:
+        """Return the reported deal if a query only shows the second of its time."""
+        if (
+            reported is not None
+            and isinstance(queried.ts, (int, float))
+            and isinstance(reported.ts, (int, float))
+            and queried.ts == reported.ts // 1
+            and queried.quantity == reported.quantity
+        ):
+            return reported
+        return queried
+
     def absorb(self, trade: Trade) -> None:
         """Learn from the Trade as it is now."""
         status = trade.status
         queried = {deal_seq(deal.seq): deal for deal in trade_deals(trade)}
         new = sum(seq not in self.deals for seq in queried)
-        merged = {**queried}
+        merged = {
+            seq: self._finer(deal, self.deals.get(seq)) for seq, deal in queried.items()
+        }
         for seq, deal in self.deals.items():
             merged.setdefault(seq, deal)
         total = sum(deal.quantity for deal in merged.values())

@@ -2134,15 +2134,17 @@ class PositionSync:
         accounts = self.api.list_accounts() if account is None else [account]
         for index, acc in enumerate(accounts):
             account_key = self._get_account_key(acc)
-            again = False
+            again = unanswered = False
             if account_key in recoverable:
                 repeat = self._query_trades(acc)
                 again = repeat is not False
                 if repeat is None:
                     failed.add(account_key)
+                    unanswered = True
             last_deal = self._last_deal_monotonic.get(account_key, float("-inf"))
             if not self._cut_off():
-                again |= not self._sync_account_positions(acc, refresh_trades=False)
+                synced = self._sync_account_positions(acc, refresh_trades=False)
+                unanswered |= not synced
             if self._cut_off():
                 # Asking on would only block the caller longer.
                 logger.warning(
@@ -2152,7 +2154,7 @@ class PositionSync:
                 for rest in accounts[index:]:
                     key = self._get_account_key(rest)
                     failed.add(key)
-                    self._recovery.request(key, POSITION_QUIET_SECONDS, True)
+                    self._recovery.request(key, POSITION_QUIET_SECONDS, True, True)
                 break
             again |= time.monotonic() - last_deal < POSITION_SETTLE_SECONDS
             self._watch_positions(acc)
@@ -2161,8 +2163,10 @@ class PositionSync:
             if self._synced_generation.get(account_key, 0) != generation:
                 self._recovery.confirm(account_key)
             self._synced_generation[account_key] = generation
-            if again:
-                self._recovery.request(account_key, POSITION_QUIET_SECONDS, True)
+            if again or unanswered:
+                self._recovery.request(
+                    account_key, POSITION_QUIET_SECONDS, True, unanswered
+                )
         self._refresh_trade_references()
         self._replay_reports()
         only = None if account is None else self._get_account_key(account)
