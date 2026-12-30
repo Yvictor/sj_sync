@@ -104,7 +104,7 @@ jobs:
       - name: Install dependencies
         run: |
           uv sync --python 3.10
-          uv pip install --python .venv/bin/python "shioaji==${{ matrix.shioaji-version }}"
+          uv pip install --python .venv/bin/python "shioaji==${{ matrix.shioaji-version }}" "sentry-sdk<3"
 
       - name: Run compatibility tests with coverage
         run: |

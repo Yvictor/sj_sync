@@ -170,6 +170,30 @@ price. The latest successful modified price is stored in
 operations preserve that value, matching the Trade returned by
 `api.update_status()`.
 
+#### Recovery after a disconnection (Shioaji 1.2.x and 1.3.x)
+
+Reports sent while the connection is down are never sent again. `PositionSync`
+recovers from this automatically, with nothing to configure:
+
+- After Shioaji reconnects, every signed stock and futures account is queried with
+  `api.update_status()` and `api.list_positions()`, and once more about five
+  seconds later. The Trade objects you already hold are updated.
+- The same recovery runs for an account when a report's `event_id` shows that
+  earlier reports were skipped, or when a report's order stays unknown.
+- Nothing is queried while Shioaji is reconnecting. Failed queries are retried
+  with an increasing delay. Queries run in a background thread.
+- A deal or cancellation seen by both a query and a report is counted once.
+- Missed reports are **not** replayed to your order callback. Only Trade and
+  position state is repaired.
+- Your own session event callback keeps working, whether it is set before or after
+  `PositionSync` is created.
+- Shioaji stops reconnecting after about one minute. Log in again, then call
+  `sync.sync_from_api()`.
+- Combo order Trades are not covered.
+
+On a new installation of Shioaji 1.2.x or 1.3.x, also install `"sentry-sdk<3"`;
+`import shioaji` fails with `sentry-sdk` 3.1.0.
+
 Live Trade synchronization is intentionally disabled on Shioaji 1.4 and later.
 Shioaji 1.5+ returns immutable Trade snapshots without stable object identity;
 that behavior must be implemented by Shioaji's Rust core. Position syncing and

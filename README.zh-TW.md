@@ -166,6 +166,23 @@ sj_sync 不會把組合單（combo）的委託／成交回報投影到 Trade；�
 `trade.status.modified_price`。後續刪單、減量或失敗操作都不會清除這個值，
 行為與 `api.update_status()` 回傳的 Trade 一致。
 
+#### 斷線後自動補正（Shioaji 1.2.x 與 1.3.x）
+
+斷線期間的回報不會重送。`PositionSync` 會自動補正，不需要任何設定：
+
+- Shioaji 重連後，會對每個已簽署的證券與期貨帳戶查詢 `api.update_status()` 與
+  `api.list_positions()`，約 5 秒後再查一次，並更新你手上原本的 Trade 物件。
+- 回報的 `event_id` 顯示前面有漏，或回報一直找不到對應的委託時，也會補查該帳戶。
+- 重連期間不送查詢；查詢失敗會拉長間隔重試。查詢都在背景 thread 執行。
+- 同一筆成交或取消，查詢和回報都收到時只計算一次。
+- 漏掉的回報**不會**補送到你的 order callback，只會補正 Trade 與部位。
+- 你自己的連線事件 callback 照常運作，不論在建立 `PositionSync` 之前或之後設定。
+- Shioaji 約 1 分鐘連不上就會停止重連，請重新登入後呼叫 `sync.sync_from_api()`。
+- 不包含組合單的 Trade。
+
+全新安裝 Shioaji 1.2.x 或 1.3.x 時，請一併安裝 `"sentry-sdk<3"`；搭配
+`sentry-sdk` 3.1.0 時 `import shioaji` 會失敗。
+
 Shioaji 1.4 以上版本會明確停用 Trade 主動同步。Shioaji 1.5+ 回傳沒有穩定
 object identity 的唯讀 Trade snapshots，因此需由 Shioaji Rust core 實作此能力。
 部位同步與 `sync.list_trades()` 仍可使用，初始化時會記錄功能停用 warning。
