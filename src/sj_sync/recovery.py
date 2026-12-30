@@ -216,10 +216,10 @@ class RecoveryScheduler:
         """Ask for one account, or all of them, to be recovered once connected."""
         with self._cond:
             if not self._closed:
-                if account_key is None or self._abandoned:
+                if account_key is None:
                     self._all_accounts = True
                 else:
-                    self._add(account_key, 0.0, True)
+                    self._add_sync(account_key)
                 self._start()
                 self._cond.notify_all()
 
@@ -262,6 +262,13 @@ class RecoveryScheduler:
         request.rechecks = 0
         return request
 
+    def _add_sync(self, account_key: str) -> None:
+        """Query now, and once more later in case the first answer is behind."""
+        request = self._add(account_key, 0.0, True)
+        request.due = time.monotonic()
+        request.attempts = 0
+        request.follow_up = True
+
     def _start(self) -> None:
         if self._thread is None and not self._closed:
             self._thread = threading.Thread(
@@ -290,10 +297,7 @@ class RecoveryScheduler:
                     account_keys = self._accounts()
                     self._all_accounts = False
                     for account_key in account_keys:
-                        request = self._add(account_key, 0.0, True)
-                        request.due = time.monotonic()
-                        request.attempts = 0
-                        request.follow_up = True
+                        self._add_sync(account_key)
                 timeout = blocked or None
                 if ready and self._requests:
                     account_key, request = min(

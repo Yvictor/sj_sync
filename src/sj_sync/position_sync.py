@@ -1078,11 +1078,8 @@ class PositionSync:
                 if account_key in self._suspect_positions and not final:
                     return RecoveryResult.RECHECK
                 self._suspect_positions.discard(account_key)
-                if missed and self._contains_deals(account, missed, positions):
-                    # Only what they closed of yesterday's lots was unknown.
-                    self._replace_positions(account, positions, known)
-                    return RecoveryResult.DONE
                 # Without a missed deal, local yesterday offsets are right too.
+                missed -= self._repair_offsets(account, missed, positions)
                 return RecoveryResult.RECHECK if missed else RecoveryResult.DONE
             if positions == unconfirmed and now - last_deal > POSITION_SETTLE_SECONDS:
                 self._replace_positions(account, positions, known)
@@ -1122,34 +1119,48 @@ class PositionSync:
             for code in {*expected, *answer}
         )
 
-    def _contains_deals(
+    def _repair_offsets(
         self, account: Account, missed: Deals, positions: Positions
-    ) -> bool:
-        """Return whether yesterday's lots plus today's deals give the answer."""
+    ) -> Deals:
+        """Take over what missed deals closed of yesterday's lots.
+
+        The quantities already agree. Each stock is checked on its own: yesterday's
+        lots plus today's deals must give the answer. Returns the deals now covered.
+        """
+        if not missed or account.account_type != AccountType.Stock:
+            return set()
         account_key = self._get_account_key(account)
-        if account.account_type != AccountType.Stock:
-            return False
+        answer = cast(Dict[Tuple[str, StockOrderCond], StockPosition], positions)
         with self._trade_lock:
-            trades = [
-                (trade.contract.code, trade.order.action, trade.status.deal_quantity)
-                for key, trade in self._trades.items()
-                if key[0] == account_key
-            ]
             codes = {
-                trade.contract.code
-                for order_id, _seq in missed
+                (order_id, seq): trade.contract.code
+                for order_id, seq in missed
                 if (trade := self._trades.get((account_key, order_id)))
             }
-        total = dict.fromkeys(codes, 0)
-        for code, action, quantity in trades:
-            if code in codes:
-                total[code] += quantity if action == Action.Buy else -quantity
-        for position in cast(Dict[object, StockPosition], positions).values():
-            if position.code in codes:
-                opened_today = position.quantity - position.yd_quantity
+            total = dict.fromkeys(codes.values(), 0)
+            for key, trade in self._trades.items():
+                code = trade.contract.code
+                if key[0] == account_key and code in total:
+                    sign = 1 if trade.order.action == Action.Buy else -1
+                    total[code] += sign * trade.status.deal_quantity
+        held = {position.code for position in answer.values()}
+        for position in answer.values():
+            if position.code in total:
                 sign = 1 if position.direction == Action.Buy else -1
-                total[position.code] -= sign * opened_today
-        return not any(total.values())
+                total[position.code] -= sign * (
+                    position.quantity - position.yd_quantity
+                )
+        # A stock that was closed out may be missing from the answer.
+        right = {code for code, left in total.items() if not left or code not in held}
+        covered = {deal for deal, code in codes.items() if code in right}
+        if covered:
+            local = self._stock_positions.setdefault(account_key, {})
+            local.update({key: p for key, p in answer.items() if p.code in right})
+            self._position_deals.setdefault(account_key, set()).update(covered)
+            self._position_revisions[account_key] = (
+                self._position_revisions.get(account_key, 0) + 1
+            )
+        return covered
 
     def _position_version(self, account_key: str) -> Tuple[int, int]:
         """Return a value that changes when a running position query is outdated."""

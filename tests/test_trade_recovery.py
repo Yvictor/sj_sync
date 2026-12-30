@@ -1,5 +1,6 @@
 """Recovery of Trades and positions after missed reports (Shioaji 1.2/1.3)."""
 
+import copy
 import datetime
 import subprocess
 import sys
@@ -17,6 +18,7 @@ from sj_sync import ledger as ledger_module
 from sj_sync import position_sync as position_sync_module
 from sj_sync import recovery as recovery_module
 from sj_sync.ledger import TradeLedger
+from sj_sync.models import StockPosition
 from sj_sync.recovery import RecoveryResult, RecoveryScheduler, ReportSequenceTracker
 from sj_sync.shioaji_compat import (
     AccountType,
@@ -856,8 +858,28 @@ class TestRepeatedDisconnection:
         queried = [c.args[0] for c in server.api.update_status.call_args_list]
         assert all(account is second for account in queried)
 
-    def test_margin_sell_unknown_at_creation(self, server):
-        """2 margin lots yesterday, 1 sold today, but creation saw no Trades."""
+    def test_syncing_one_account_after_logging_in_again(self, server, sync):
+        """Both answers right after event 0 are still behind."""
+        second = SimpleNamespace(**{**vars(server.account), "account_id": "7654321"})
+        server.api.list_accounts.return_value = [server.account, second]
+        server.api.quote.set_event_callback(
+            lambda *_args: sync.sync_from_api(account=server.account)
+        )
+        server.api.quote.emit(12)
+        server.api.quote.emit(1)
+        server.api.quote.emit(0)
+        assert wait_until(lambda: follow_up_planned(sync))
+        server.held = 5
+        assert wait_until(lambda: held(sync) == 5)
+        queried = [c.args[0] for c in server.api.update_status.call_args_list]
+        assert all(account is server.account for account in queried)
+
+    @pytest.mark.parametrize("other", [None, "closed out", "not explained"])
+    def test_margin_sell_unknown_at_creation(self, server, other):
+        """2 margin lots yesterday, 1 sold today, but creation saw no Trades.
+
+        Another stock must not decide whether this one is repaired.
+        """
         order = server.trade.order
         order.order_cond, order.action = StockOrderCond.MarginTrading, Action.Sell
         order.quantity = 1
@@ -868,22 +890,79 @@ class TestRepeatedDisconnection:
             position.code, position.direction = "2330", Action.Buy
             position.quantity, position.yd_quantity = 1, 2
             position.cond = StockOrderCond.MarginTrading
-            return [position]
+            if other != "not explained":
+                return [position]
+            wrong = Mock(spec=SjStockPosition)
+            wrong.code, wrong.direction = "2317", Action.Buy
+            wrong.quantity = wrong.yd_quantity = 3
+            wrong.cond = StockOrderCond.Cash
+            return [position, wrong]
 
-        failures = [no_answer()]
+        failures = [no_answer(), no_answer()]
+        trades = [server.trade]
+        server.api.list_trades.side_effect = lambda: list(trades)
 
         def query(*_args, **_kwargs):
             if failures:
                 raise failures.pop()
             server.update_status()
+            if other and len(trades) == 1:
+                trade = copy.deepcopy(server.trade)
+                trade.order.id = trade.status.id = "order-2"
+                trade.order.ordno = "B0001"
+                trade.order.order_cond = StockOrderCond.Cash
+                trade.contract.code = "2317"
+                trades.append(trade)
 
         server.api.list_positions.side_effect = positions
         server.api.update_status.side_effect = query
         with PositionSync(server.api) as sync:
-            assert wait_until(
-                lambda: sync.list_positions()[0].yd_remaining_quantity == 1
+            assert not failures
+
+            def margin():
+                rows = sync.list_positions()
+                return next(row for row in rows if row.code == "2330")
+
+            assert wait_until(lambda: margin().yd_remaining_quantity == 1)
+            assert margin().quantity == 1
+
+    def test_repairing_one_stock_leaves_the_others_alone(self, server, sync):
+        """The answer may not know yet what another stock's report did."""
+        account = server.account
+
+        def held_lots(code, quantity, yesterday, offset, cond):
+            return StockPosition(
+                code=code,
+                direction=Action.Buy,
+                quantity=quantity,
+                yd_quantity=yesterday,
+                yd_offset_quantity=offset,
+                cond=cond,
             )
-            assert held(sync) == 1
+
+        margin = ("2330", StockOrderCond.MarginTrading)
+        cash = ("2317", StockOrderCond.Cash)
+        sync._stock_positions[ACCOUNT] = {
+            margin: held_lots("2330", 1, 2, 1, margin[1]),
+            cash: held_lots("2317", 1, 2, 0, cash[1]),
+        }
+        answer = {
+            margin: held_lots("2330", 1, 2, 0, margin[1]),
+            cash: held_lots("2317", 1, 2, 1, cash[1]),
+        }
+        sold = SimpleNamespace(
+            order=SimpleNamespace(action=Action.Sell),
+            contract=SimpleNamespace(code="2317"),
+            status=server.status(Status.Filled, [("9", 1)]),
+        )
+        sync._trades = {(ACCOUNT, "order-9"): sold}
+        covered = sync._repair_offsets(
+            account, {("order-9", "9"), ("unknown", "1")}, answer
+        )
+        assert covered == {("order-9", "9")}
+        local = sync._stock_positions[ACCOUNT]
+        assert local[margin].yd_offset_quantity == 1
+        assert local[cash].yd_offset_quantity == 1
 
     def test_many_short_disconnections(self, server, network):
         with PositionSync(server.api) as sync:
