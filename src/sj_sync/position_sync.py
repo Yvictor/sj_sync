@@ -1731,6 +1731,11 @@ class PositionSync:
         """
         rows = []
         odd: Dict[Tuple[str, StockOrderCond, Action], int] = {}
+        order_ids: Dict[int, Set[str]] = {}
+        if without:
+            with self._trade_lock:
+                for (_account_key, order_id), trade in self._trades.items():
+                    order_ids.setdefault(id(trade), set()).add(order_id)
         for trade in self.api.list_trades():
             order = trade.order
             if self._get_account_key(order.account) != self._get_account_key(account):
@@ -1756,11 +1761,13 @@ class PositionSync:
             if len(sizes) != len(deals) or sum(sizes) != quantity:
                 deals = [(0.0, quantity)]
             elif without:
+                # An order ID can be used again, so the Trade is known by its key.
+                names = order_ids.get(id(trade), {trade.status.id})
                 deals = [
                     (deal.ts, deal.quantity)
                     for deal in trade_deals(trade)
                     if not is_past_deal(deal)
-                    and (trade.status.id, deal_seq(deal.seq)) not in without
+                    and not {(name, deal_seq(deal.seq)) for name in names} & without
                 ]
             for ts, size in deals:
                 rows.append((ts, trade.contract.code, order, size))

@@ -2189,6 +2189,30 @@ class TestPositionConfirmation:
             local = sync._stock_positions[ACCOUNT]["2330", cash]
             assert (local.quantity, local.yd_offset_quantity) == (7, 0)
 
+    def test_smart_sync_with_an_order_id_used_again(self, server):
+        """The missing sell has yesterday's order ID, and must still be left out."""
+        make, margin = TestRepeatedDisconnection, StockOrderCond.MarginTrading
+        old = make.filled(server, "2", Action.Sell, margin)
+        old.status = server.status(Status.Cancelled, [], cancelled=1, order_quantity=1)
+        old.status.id = old.order.id
+        old.order.ordno = "B0002"
+        trades, rows = [old], [make.row(5, 5, margin)]
+        server.api.list_trades.side_effect = lambda: list(trades)
+        server.api.list_positions.side_effect = lambda **_kwargs: list(rows)
+        server.api.update_status.side_effect = lambda *_args, **_kwargs: None
+        with PositionSync(server.api, sync_threshold=60) as sync:
+            trades[:] = [
+                make.filled(server, "1", Action.Sell, margin),
+                make.filled(server, "2", Action.Sell, margin),
+            ]
+            sync._query_trades(server.account)
+            assert (ACCOUNT, "order-2@1") in sync._trades
+            rows[:] = [make.row(4, 5, margin)]
+            sync.list_positions()
+            sync._executor.submit(lambda: None).result()
+            local = sync._stock_positions[ACCOUNT]["2330", margin]
+            assert (local.quantity, local.yd_offset_quantity) == (4, 1)
+
     def test_smart_sync_tells_margin_from_short(self, server):
         """After a short sell only: margin 5 and short 1, not margin 4."""
         make = TestRepeatedDisconnection
