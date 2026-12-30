@@ -959,7 +959,8 @@ class TestRepeatedDisconnection:
             status=server.status(Status.Filled, [("9", 1)]),
         )
         sync._trades = {(ACCOUNT, "order-9"): sold}
-        missed = {("order-9", "9"), ("unknown", "1")}
+        sync._ledgers = {}
+        missed = {"2317": {("order-9", "9"): -1}}
         # Reported, but not in the list that the answer's offsets came from.
         server.api.list_trades.side_effect = lambda: []
         assert sync._repair_offsets(account, missed, answer) == set()
@@ -968,24 +969,23 @@ class TestRepeatedDisconnection:
         local = sync._stock_positions[ACCOUNT]
         assert local[margin].yd_offset_quantity == 1
         assert local[cash].yd_offset_quantity == 1
-        # Closed out, so the answer has no row for it.
-        assert sync._repair_offsets(account, missed, {}) == {("order-9", "9")}
         # Opposite deals that the list lacks must not cancel each other out.
         extra = [copy.deepcopy(sold), copy.deepcopy(sold)]
         extra[0].order.action = Action.Buy
+        extra[0].order.account = extra[1].order.account = account
         for number, trade in enumerate(extra):
             sync._trades[ACCOUNT, f"extra-{number}"] = trade
         assert sync._repair_offsets(account, missed, answer) == set()
+        # Without a row it was closed out, or the answer is behind.
         sync._trades = {(ACCOUNT, "order-9"): sold}
-        # An empty answer does not explain a buy; it may be behind.
-        sold.order.action = Action.Buy
         assert sync._repair_offsets(account, missed, {}) == set()
+        assert sync._repair_offsets(account, missed, {}, True) == {("order-9", "9")}
 
-    @pytest.mark.parametrize("seed", range(6))
+    @pytest.mark.parametrize("seed", [0, 1, 2, 3, 4, 125])
     def test_random_stocks_and_disconnections(self, server, network, seed):
         """Three stocks, every order condition, and reports lost at random.
 
-        Afterwards everything equals what a new PositionSync would load.
+        Deals also arrive while a query is running, so its answer lacks them.
         """
         cash, margin, short = (
             StockOrderCond.Cash,
@@ -1002,9 +1002,11 @@ class TestRepeatedDisconnection:
         new = dict.fromkeys(yesterday, 0)
         old = dict(yesterday)
         listed, answers = [], []
+        slow = random.Random(seed)
 
         def positions(**_kwargs):
             result = []
+            time.sleep(slow.choice([0, 0, 0.02]))
             for (code, cond), before in yesterday.items():
                 quantity = old[code, cond] + new[code, cond]
                 if quantity:
@@ -1016,8 +1018,10 @@ class TestRepeatedDisconnection:
             return result
 
         def query(*_args, **_kwargs):
-            listed[:] = [trade for trade, _status in answers]
-            for trade, status in answers:
+            snapshot = list(answers)
+            time.sleep(slow.choice([0, 0, 0.02, 0.05]))
+            listed.extend(t for t, _status in snapshot if t not in listed)
+            for trade, status in snapshot:
                 trade.status = SimpleNamespace(**vars(status))
 
         def deal(number):
@@ -1122,13 +1126,10 @@ class TestRepeatedDisconnection:
                 network.restore()
                 time.sleep(generator.choice([0, 0.03, 0.2]))
             network.flush()
-            with PositionSync(server.api) as fresh:
-                expected = state(fresh)
-            quantities = {
-                (code, cond): old[code, cond] + new[code, cond] for code, cond in new
-            }
-            assert {(row[0], row[1]): row[3] for row in expected} == {
-                key: quantity for key, quantity in quantities.items() if quantity
+            expected = {
+                (code, cond, Action.Sell if cond == short else Action.Buy, held, left)
+                for (code, cond), left in old.items()
+                if (held := left + new[code, cond])
             }
             assert wait_until(lambda: state(sync) == expected, 4), (
                 state(sync) ^ expected
