@@ -2172,6 +2172,23 @@ class TestPositionConfirmation:
             assert (local.quantity, local.yd_offset_quantity) == (5, 1)
             assert sync._position_deals[ACCOUNT] == {("order-1", "1"), ("order-2", "2")}
 
+    def test_smart_sync_with_missed_buys_and_a_day_trade_sell(self, server):
+        """The sell that is still to come closes today's lots, not yesterday's."""
+        make, cash = TestRepeatedDisconnection, StockOrderCond.Cash
+        trades, rows = [], [make.row(5, 5, cash)]
+        server.api.list_trades.side_effect = lambda: list(trades)
+        server.api.list_positions.side_effect = lambda **_kwargs: list(rows)
+        server.api.update_status.side_effect = lambda *_args, **_kwargs: None
+        with PositionSync(server.api, sync_threshold=60) as sync:
+            for number, action in enumerate((Action.Buy, Action.Buy, Action.Sell), 1):
+                trades.append(make.filled(server, str(number), action, cash))
+            sync._query_trades(server.account)
+            rows[:] = [make.row(7, 5, cash)]
+            sync.list_positions()
+            sync._executor.submit(lambda: None).result()
+            local = sync._stock_positions[ACCOUNT]["2330", cash]
+            assert (local.quantity, local.yd_offset_quantity) == (7, 0)
+
     def test_smart_sync_tells_margin_from_short(self, server):
         """After a short sell only: margin 5 and short 1, not margin 4."""
         make = TestRepeatedDisconnection

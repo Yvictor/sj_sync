@@ -2,6 +2,7 @@
 
 from loguru import logger
 from typing import (
+    AbstractSet,
     Set,
     Dict,
     Iterable,
@@ -1720,12 +1721,13 @@ class PositionSync:
             return {}
 
     def _sum_yd_offsets(
-        self, account: Account
+        self, account: Account, without: AbstractSet[Tuple[str, str]] = frozenset()
     ) -> Dict[Tuple[str, StockOrderCond, Action], int]:
         """Sum today's deals that closed yesterday's positions.
 
         Like the live updates, cash deals first close what was opened today. Odd
-        lots are in shares, so only full thousands of them count.
+        lots are in shares, so only full thousands of them count. The deals in
+        ``without`` are left out, as if they had not been made yet.
         """
         rows = []
         odd: Dict[Tuple[str, StockOrderCond, Action], int] = {}
@@ -1753,6 +1755,13 @@ class PositionSync:
             sizes = [size for _ts, size in deals if isinstance(size, int)]
             if len(sizes) != len(deals) or sum(sizes) != quantity:
                 deals = [(0.0, quantity)]
+            elif without:
+                deals = [
+                    (deal.ts, deal.quantity)
+                    for deal in trade_deals(trade)
+                    if not is_past_deal(deal)
+                    and (trade.status.id, deal_seq(deal.seq)) not in without
+                ]
             for ts, size in deals:
                 rows.append((ts, trade.contract.code, order, size))
 
@@ -2214,13 +2223,9 @@ class PositionSync:
         if len(counts) > 1 and account.account_type == AccountType.Stock:
             # Margin and short may differ although their sum does not.
             wanted = self._rows(book, positions)
+            states = self._after_each_deal(account, book, items[:count])
             count = next(
-                (
-                    number
-                    for number in reversed(counts)
-                    if self._after_deals(account, book, dict(items[:number])) == wanted
-                ),
-                count,
+                (n for n in reversed(counts) if states[n - 1] == wanted), count
             )
         return dict(items[:count])
 
@@ -2231,10 +2236,10 @@ class PositionSync:
             if self._book(p) == book and p.quantity
         }
 
-    def _after_deals(
-        self, account: Account, book: Book, deals: Dict[Tuple[str, str], int]
-    ) -> Set[Tuple]:
-        """Return what a book would be after these deals, without changing it."""
+    def _after_each_deal(
+        self, account: Account, book: Book, deals: List[Tuple[Tuple[str, str], int]]
+    ) -> List[Set[Tuple]]:
+        """Return what a book would be after each of these deals, changing nothing."""
         account_key = self._get_account_key(account)
         trial = copy.copy(self)
         trial._last_deal_time = {}
@@ -2248,13 +2253,15 @@ class PositionSync:
         with self._trade_lock:
             orders = [
                 (self._trades[account_key, order_id].order, abs(quantity))
-                for (order_id, _seq), quantity in deals.items()
+                for (order_id, _seq), quantity in deals
             ]
+        states = []
         for order, quantity in orders:
             trial._update_stock_position(
                 account, book[0], order.action, quantity, 0.0, order.order_cond
             )
-        return self._rows(book, trial._stock_positions[account_key])
+            states.append(self._rows(book, trial._stock_positions[account_key]))
+        return states
 
     def _without_offsets(
         self, account: Account, positions: Positions, rest: MissedDeals
@@ -2262,18 +2269,9 @@ class PositionSync:
         """Return the answer with offsets that leave out the deals it does not have."""
         if account.account_type != AccountType.Stock or not any(rest.values()):
             return positions
-        account_key = self._get_account_key(account)
-        trades_sum = dict(self._sum_yd_offsets(account))
-        with self._trade_lock:
-            for deals in rest.values():
-                for (order_id, _seq), quantity in deals.items():
-                    trade = self._trades[account_key, order_id]
-                    key = (
-                        trade.contract.code,
-                        trade.order.order_cond,
-                        trade.order.action,
-                    )
-                    trades_sum[key] = trades_sum.get(key, 0) - abs(quantity)
+        trades_sum = self._sum_yd_offsets(
+            account, {deal for deals in rest.values() for deal in deals}
+        )
         result: Dict[Tuple[str, StockOrderCond], StockPosition] = {}
         stocks = cast(Dict[Tuple[str, StockOrderCond], StockPosition], positions)
         for row, position in stocks.items():
