@@ -2351,6 +2351,42 @@ class TestPositionConfirmation:
             bought.status.deals = deals
             assert sync._incomplete_books(server.account) == {("2330", True)}
 
+    @pytest.mark.parametrize("bought_first", [True, False])
+    def test_deals_of_the_same_second_are_told_apart(self, server, bought_first):
+        """The deal numbers show which came first if the times are the same."""
+        make, cash = TestRepeatedDisconnection, StockOrderCond.Cash
+        sold = make.filled(server, "1", Action.Sell, cash)
+        bought = make.filled(server, "2", Action.Buy, cash)
+        sold.status.deals[0].ts = bought.status.deals[0].ts = time.time()
+        sold.status.deals[0].seq = "000102"
+        bought.status.deals[0].seq = "000101" if bought_first else "000103"
+        server.api.list_trades.side_effect = lambda: [sold, bought]
+        server.api.update_status.side_effect = lambda *_args, **_kwargs: None
+        with PositionSync(server.api) as sync:
+            offsets = sync._sum_yd_offsets(server.account)
+            assert offsets["2330", cash, Action.Sell] == (0 if bought_first else 1)
+
+    def test_a_manual_sync_without_all_deals_is_checked_again(self, server):
+        """The answer to a manual sync may lack the deals of a buy."""
+        make, cash = TestRepeatedDisconnection, StockOrderCond.Cash
+        sold = make.filled(server, "1", Action.Sell, cash)
+        bought = make.filled(server, "2", Action.Buy, cash)
+        now = time.time()
+        sold.status.deals[0].ts, bought.status.deals[0].ts = now - 2, now - 1
+        rows, deals = [make.row(5, 5, cash)], bought.status.deals
+        server.api.list_trades.side_effect = lambda: [sold, bought]
+        server.api.list_positions.side_effect = lambda **_kwargs: list(rows)
+        server.api.update_status.side_effect = lambda *_args, **_kwargs: None
+        with PositionSync(server.api) as sync:
+            assert idle(sync)
+            bought.status.deals = []
+            sync.sync_from_api()
+            assert sync._recovery._requests
+            bought.status.deals = deals
+            assert idle(sync)
+            local = sync._stock_positions[ACCOUNT]["2330", cash]
+            assert (local.quantity, local.yd_offset_quantity) == (5, 1)
+
     def test_smart_sync_tells_margin_from_short(self, server):
         """After a short sell only: margin 5 and short 1, not margin 4."""
         make = TestRepeatedDisconnection

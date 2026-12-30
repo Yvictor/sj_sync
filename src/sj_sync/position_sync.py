@@ -446,7 +446,7 @@ class PositionSync:
             ]
 
     def _all_trades(self, account_key: str) -> List[Any]:
-        """Return the SDK's list and the orders missing from it as their ID is reused.
+        """Return the filled orders, also those not listed as their ID is reused.
 
         If a listed Trade may be the same order as one made from the reports, the
         one with more deals stands for both. All are copies that no query changes.
@@ -479,6 +479,7 @@ class PositionSync:
             return [
                 trade_snapshot(trade)
                 for trade in (*trades.values(), *self._replaced(account_key))
+                if trade.status.deal_quantity
             ]
 
     def _tracked(self, key: Tuple[str, str]) -> Optional[Trade]:
@@ -1689,6 +1690,10 @@ class PositionSync:
                         self._note_stale_offsets(
                             account, {self._book(p) for p in positions.values()}
                         )
+                        if self._stale_offsets.get(account_key):
+                            self._recovery.request(
+                                account_key, POSITION_QUIET_SECONDS, forced=True
+                            )
                     self._replace_positions(account, positions, known_deals)
                     logger.info(f"Synced positions from API for account {account_key}")
                     return True
@@ -1854,13 +1859,13 @@ class PositionSync:
                 odd[key] = odd.get(key, 0) + quantity
                 continue
             deals = [
-                (deal.ts, deal.quantity)
+                (deal.ts, deal_seq(deal.seq).zfill(12), deal.quantity)
                 for deal in trade_deals(trade)
                 if not is_past_deal(deal)
             ]
-            sizes = [size for _ts, size in deals if isinstance(size, int)]
+            sizes = [size for *_when, size in deals if isinstance(size, int)]
             if len(sizes) != len(deals) or sum(sizes) != quantity:
-                deals = [(0.0, quantity)]
+                deals = [(0.0, "", quantity)]
                 if order.order_cond == StockOrderCond.Cash:
                     # Which lots it closed depends on when it was filled.
                     unclear.add(kind)
@@ -1868,13 +1873,13 @@ class PositionSync:
                 # An order ID can be used again, so the Trade is known by its key.
                 names = order_ids.get(trade.source, {trade.status.id})
                 deals = [
-                    (deal.ts, deal.quantity)
+                    (deal.ts, deal_seq(deal.seq).zfill(12), deal.quantity)
                     for deal in trade_deals(trade)
                     if not is_past_deal(deal)
                     and not {(name, deal_seq(deal.seq)) for name in names} & without
                 ]
-            for ts, size in deals:
-                rows.append((ts, trade.contract.code, order, size))
+            for ts, seq, size in deals:
+                rows.append((ts, seq, trade.contract.code, order, size))
 
         if not without:
             # Never equal to the known quantity, so they are checked again.
@@ -1882,7 +1887,7 @@ class PositionSync:
             self._offset_basis.__dict__.setdefault("dealt", {})[account_key] = dealt
         opened: Dict[Tuple[str, Action], int] = {}
         offsets: Dict[Tuple[str, StockOrderCond, Action], int] = {}
-        for _ts, code, order, size in sorted(rows, key=lambda row: row[0]):
+        for _ts, _seq, code, order, size in sorted(rows, key=lambda row: row[:2]):
             action, cond = order.action, order.order_cond
             closed = 0
             if cond == StockOrderCond.Cash:
