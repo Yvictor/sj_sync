@@ -3,6 +3,7 @@
 from loguru import logger
 from typing import (
     AbstractSet,
+    Any,
     Set,
     Dict,
     Iterable,
@@ -21,6 +22,7 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from .shioaji_compat import (
     sj,
     Account,
@@ -203,6 +205,9 @@ class PositionSync:
         self._recovery_available = True
         self._recovery_failures: Dict[str, int] = {}
         self._unanswered = threading.local()  # Queries of each thread.
+        # What is known about each order, kept when Shioaji reuses its Trade.
+        self._order_facts: Dict[Tuple[str, str], Any] = {}
+        self._replaced_trades: Dict[Tuple[str, str], Any] = {}
         self._trade_aliases: Dict[Tuple[str, str], List[Trade]] = {}
         self._report_sequences = ReportSequenceTracker()
         self._recovery = RecoveryScheduler(
@@ -280,6 +285,9 @@ class PositionSync:
         """Track a Trade, keeping objects the user already holds up to date."""
         previous = self._trades.get(key)
         self._trades[key] = trade
+        self._replaced_trades.pop(key, None)
+        if key not in self._order_facts:
+            self._order_facts[key] = self._facts_of(trade)
         if key not in self._ledgers:
             # Only the first load can contain cancels reported before this sync.
             self._ledgers[key] = TradeLedger(trade, known_cancel=self._loading)
@@ -396,8 +404,52 @@ class PositionSync:
     def _release_trade(self, key: Tuple[str, str]) -> None:
         """Stop writing to a Trade that Shioaji turned into another order."""
         self._trades.pop(key, None)
-        self._ledgers.pop(key, None)
+        ledger, facts = self._ledgers.pop(key, None), self._order_facts.pop(key, None)
+        if ledger is not None and facts is not None and ledger.deals:
+            # Its deals still changed today's positions.
+            deals = list(ledger.deals.values())
+            facts.status = SimpleNamespace(
+                id=key[1],
+                status=Status.Filled,
+                deals=deals,
+                deal_quantity=sum(deal.quantity for deal in deals),
+            )
+            self._replaced_trades[key] = facts
         self._trade_aliases.pop(key, None)
+
+    @staticmethod
+    def _facts_of(trade: Trade) -> Any:
+        """Return what offsets need to know of an order, in case it is replaced."""
+        order = trade.order
+        names = ("account", "action", "order_cond", "order_lot")
+        known = {name: getattr(order, name) for name in names if hasattr(order, name)}
+        return SimpleNamespace(
+            order=SimpleNamespace(**known),
+            contract=SimpleNamespace(code=trade.contract.code),
+        )
+
+    def _replaced(self, account_key: str) -> List[Any]:
+        """Return the filled orders whose Trade now shows another order."""
+        with self._trade_lock:
+            return [
+                trade
+                for key, trade in self._replaced_trades.items()
+                if key[0] == account_key
+            ]
+
+    def _all_trades(self, account_key: str) -> List[Any]:
+        """Return the SDK's list and the orders missing from it as their ID is reused."""
+        listed = list(self.api.list_trades())
+        objects = {id(trade) for trade in listed}
+        with self._trade_lock:
+            unlisted = [
+                self._trades[key]
+                for base, keys in self._order_keys.items()
+                if base[0] == account_key and len(keys) > 1
+                for key in keys
+                if key in self._trades and id(self._trades[key]) not in objects
+            ]
+        return [*listed, *unlisted, *self._replaced(account_key)]
 
     def _tracked(self, key: Tuple[str, str]) -> Optional[Trade]:
         """Return the Trade of a key if it still shows that order."""
@@ -1296,15 +1348,17 @@ class PositionSync:
                     total[kind] = total.get(kind, 0) + quantity
             return total
 
-        listed = dealt(self.api.list_trades())
+        listed = dealt(self._all_trades(account_key))
         with self._trade_lock:
-            if self._position_deals.get(account_key, set()) - self._known_deals(
-                account_key
-            ):
+            known_deals = self._known_deals(account_key) | {
+                (trade.status.id, deal_seq(deal.seq))
+                for trade in self._replaced(account_key)
+                for deal in trade.status.deals
+            }
+            if self._position_deals.get(account_key, set()) - known_deals:
                 return None
-            known = dealt(
-                trade for key, trade in self._trades.items() if key[0] == account_key
-            )
+            tracked = [t for key, t in self._trades.items() if key[0] == account_key]
+            known = dealt([*tracked, *self._replaced(account_key)])
         return {kind[0] for kind, _quantity in listed.items() ^ known.items()}
 
     def _note_stale_offsets(self, account: Account, books: Set[Book]) -> None:
@@ -1352,8 +1406,9 @@ class PositionSync:
         held = {self._book(position) for position in answer.values()}
         today: Dict[Tuple[str, StockOrderCond, Action], int] = {}
         with self._trade_lock:
-            for key, trade in self._trades.items():
-                if key[0] == account_key and self._trade_book(trade) in books:
+            tracked = [t for key, t in self._trades.items() if key[0] == account_key]
+            for trade in [*tracked, *self._replaced(account_key)]:
+                if self._trade_book(trade) in books:
                     order = trade.order
                     kind = (trade.contract.code, order.order_cond, order.action)
                     today[kind] = today.get(kind, 0) + today_quantity(trade)
@@ -1736,7 +1791,7 @@ class PositionSync:
             with self._trade_lock:
                 for (_account_key, order_id), trade in self._trades.items():
                     order_ids.setdefault(id(trade), set()).add(order_id)
-        for trade in self.api.list_trades():
+        for trade in self._all_trades(self._get_account_key(account)):
             order = trade.order
             if self._get_account_key(order.account) != self._get_account_key(account):
                 continue

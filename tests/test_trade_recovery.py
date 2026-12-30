@@ -2213,6 +2213,39 @@ class TestPositionConfirmation:
             local = sync._stock_positions[ACCOUNT]["2330", margin]
             assert (local.quantity, local.yd_offset_quantity) == (4, 1)
 
+    @pytest.mark.parametrize("threshold", [0, 60])
+    @pytest.mark.parametrize("in_place", [True, False])
+    def test_deals_count_after_their_order_id_is_used_again(
+        self, server, threshold, in_place
+    ):
+        """Shioaji replaces the Trade of a filled order, or only what it shows."""
+        make, margin = TestRepeatedDisconnection, StockOrderCond.MarginTrading
+        now = time.time()
+        first = make.filled(server, "2", Action.Sell, margin)
+        bought = make.filled(server, "3", Action.Buy, margin)
+        first.status.deals[0].ts, bought.status.deals[0].ts = now - 600, now - 300
+        first.order.ordno = "B0002"
+        trades, rows = [first, bought], [make.row(5, 5, margin)]
+        server.api.list_trades.side_effect = lambda: list(trades)
+        server.api.list_positions.side_effect = lambda **_kwargs: list(rows)
+        server.api.update_status.side_effect = lambda *_args, **_kwargs: None
+        with PositionSync(server.api, sync_threshold=threshold) as sync:
+            local = sync._stock_positions[ACCOUNT]["2330", margin]
+            assert (local.quantity, local.yd_offset_quantity) == (5, 1)
+            again = make.filled(server, "2", Action.Sell, margin)
+            again.status.deals[0].ts, again.status.deals[0].seq = now, "9"
+            if in_place:
+                first.order, first.status = again.order, again.status
+            else:
+                trades[0] = again
+            sync._query_trades(server.account)
+            assert (ACCOUNT, "order-2@1") in sync._trades
+            rows[:] = [make.row(4, 5, margin)]
+            sync._suspect_positions.clear()
+            assert idle(sync)
+            local = sync._stock_positions[ACCOUNT]["2330", margin]
+            assert (local.quantity, local.yd_offset_quantity) == (4, 2)
+
     def test_smart_sync_tells_margin_from_short(self, server):
         """After a short sell only: margin 5 and short 1, not margin 4."""
         make = TestRepeatedDisconnection
