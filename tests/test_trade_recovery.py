@@ -2074,7 +2074,10 @@ class TestPositionConfirmation:
         server.api.list_positions.side_effect = lambda **_kwargs: [
             TestRepeatedDisconnection.row(next(answers), 0, StockOrderCond.Cash)
         ]
-        sync._confirmations[ACCOUNT] = 3
+        sync._last_code_deal[ACCOUNT] = {"2330": time.monotonic()}
+        sync._recover_positions(server.account, ACCOUNT, False)
+        sync._last_code_deal.clear()
+        sync._recover_positions(server.account, ACCOUNT, False)
         results = [
             sync._recover_positions(server.account, ACCOUNT, True) for _ in range(4)
         ]
@@ -2090,6 +2093,7 @@ class TestPositionConfirmation:
             sync._executor.submit(lambda: None).result()
             server.deal("1")
             assert sum(p.quantity for p in sync._get_local_positions()) == 1
+            assert sync._in_unstable_period(server.account)  # Reads stay local.
 
     def test_margin_sells_missing_from_the_answer_hold_back_cash(self, server, sync):
         """Two margin lots sold, one bought back and one bought in cash."""
@@ -2102,6 +2106,11 @@ class TestPositionConfirmation:
         rows.append(make.row(1, 0, StockOrderCond.Cash))
         answer = sync._build_positions(server.account, rows, False)
         missed = {cash: {("a", "1"): 1}, margin: {("b", "2"): 1, ("c", "3"): -2}}
+        assert sync._half_done(server.account, cash, {cash}, missed, answer)
+        # The second margin sell came between the two queries.
+        rows = [make.row(2, 0, StockOrderCond.Cash)]
+        answer = sync._build_positions(server.account, rows, False)
+        missed = {cash: {("a", "1"): 2}, margin: {("b", "2"): -1}}
         assert sync._half_done(server.account, cash, {cash}, missed, answer)
 
     @pytest.mark.parametrize("behind", [True, False])

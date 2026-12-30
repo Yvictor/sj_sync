@@ -1139,13 +1139,16 @@ class PositionSync:
                 self._unconfirmed_positions[account_key] = {
                     book: answers[book] for book in changed - settled
                 }
-            if final and busy:
-                # Do not give up while deals of the same code keep it in doubt.
+            if busy:
+                # Do not give up while deals of the same code keep it in doubt, nor
+                # on the first answer after them.
                 self._confirmations[account_key] = MAX_CONFIRMATIONS
-                return RecoveryResult.WAIT
-            if final and doubted and confirmations:
-                self._confirmations[account_key] = confirmations - 1
-                return RecoveryResult.CONFIRM
+                if final:
+                    return RecoveryResult.WAIT
+            elif doubted and confirmations:
+                self._confirmations[account_key] = confirmations - final
+                if final:
+                    return RecoveryResult.CONFIRM
         return RecoveryResult.RECHECK
 
     @staticmethod
@@ -1235,8 +1238,10 @@ class PositionSync:
         own = self._moved(account, book, positions)
         moved = self._moved(account, other, positions)
         # The Trades show deals that the positions do not have yet.
-        if other in missed_deals:
-            return (sum(missed_deals[other].values()) - moved) * own < 0
+        if (sum(missed_deals.get(other, {}).values()) - moved) * own < 0 and (
+            other in missed_deals
+        ):
+            return True
         # The positions show deals that the Trades do not have yet.
         return other in self._changed_books(account, positions) and moved * own <= 0
 
@@ -2468,6 +2473,8 @@ class PositionSync:
                 account_key = f"{data['broker_id']}{data['account_id']}"
                 deal = self._deal_event_key(data)[1:]
                 if deal in self._position_deals.get(account_key, set()):
+                    if self.sync_threshold > 0:
+                        self._last_deal_time[account_key] = datetime.datetime.now()
                     self._recovery.request(account_key, RECHECK_SECONDS, forced=True)
                     return
                 self._position_revisions[account_key] = (
