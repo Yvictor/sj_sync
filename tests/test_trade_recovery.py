@@ -2128,15 +2128,6 @@ class TestPositionConfirmation:
             assert idle(sync)
             assert sum(p.quantity for p in sync._get_local_positions()) == 3
 
-    @pytest.mark.parametrize(
-        "deals, moved, count",
-        [([1, 1], 1, 1), ([1, 1], 2, 2), ([1, 1], 3, None), ([2, -1, 1], 2, 3)],
-    )
-    def test_oldest_deals(self, deals, moved, count):
-        items = {("order", str(n)): quantity for n, quantity in enumerate(deals)}
-        found = PositionSync._oldest_deals(items, moved)
-        assert (None if found is None else len(found)) == count
-
     def test_smart_sync_with_one_of_two_missed_margin_sells(self, server):
         """The second sell must not use up yesterday's lots twice."""
         make, margin = TestRepeatedDisconnection, StockOrderCond.MarginTrading
@@ -2154,11 +2145,79 @@ class TestPositionConfirmation:
             local = sync._stock_positions[ACCOUNT]["2330", margin]
             assert (local.quantity, local.yd_offset_quantity) == (1, 1)
             assert sync._position_deals[ACCOUNT] == {("order-1", "1")}
+            sync._take_answer(server.account, {("2330", False)}, {}, {})
             rows.clear()
-            sync._count_missed_deals(server.account, {("order-2", "2"): -1})
-            assert not sync._stock_positions[ACCOUNT]
             assert idle(sync)
             assert not sync._stock_positions[ACCOUNT]
+
+    def test_smart_sync_after_an_older_deal_was_missed(self, server):
+        """An older sell used up a yesterday lot, although a newer buy came first."""
+        make, cash = TestRepeatedDisconnection, StockOrderCond.Cash
+        trades, rows = [], [make.row(5, 5, cash)]
+        server.api.list_trades.side_effect = lambda: list(trades)
+        server.api.list_positions.side_effect = lambda **_kwargs: list(rows)
+        server.api.update_status.side_effect = lambda *_args, **_kwargs: None
+        with PositionSync(server.api, sync_threshold=60) as sync:
+            for number, action in enumerate((Action.Sell, Action.Buy, Action.Buy), 1):
+                trades.append(make.filled(server, str(number), action, cash))
+            sync._query_trades(server.account)
+            # The answer has the first two only; the second was reported.
+            with sync._positions_lock:
+                local = sync._stock_positions[ACCOUNT]["2330", StockOrderCond.Cash]
+                local.quantity = 6
+                sync._position_deals[ACCOUNT] = {("order-2", "2")}
+            sync.list_positions()
+            sync._executor.submit(lambda: None).result()
+            local = sync._stock_positions[ACCOUNT]["2330", StockOrderCond.Cash]
+            assert (local.quantity, local.yd_offset_quantity) == (5, 1)
+            assert sync._position_deals[ACCOUNT] == {("order-1", "1"), ("order-2", "2")}
+
+    def test_smart_sync_tells_margin_from_short(self, server):
+        """After a short sell only: margin 5 and short 1, not margin 4."""
+        make = TestRepeatedDisconnection
+        margin, short = StockOrderCond.MarginTrading, StockOrderCond.ShortSelling
+        trades, rows = [], [make.row(5, 5, margin)]
+        server.api.list_trades.side_effect = lambda: list(trades)
+        server.api.list_positions.side_effect = lambda **_kwargs: list(rows)
+        server.api.update_status.side_effect = lambda *_args, **_kwargs: None
+        with PositionSync(server.api, sync_threshold=60) as sync:
+            trades += [
+                make.filled(server, "1", Action.Sell, short),
+                make.filled(server, "2", Action.Sell, margin),
+                make.filled(server, "3", Action.Buy, margin),
+            ]
+            sync._query_trades(server.account)
+            row = make.row(1, 0, short)
+            row.direction = Action.Sell
+            rows.append(row)
+            sync.list_positions()
+            sync._executor.submit(lambda: None).result()
+            assert sync._position_deals[ACCOUNT] == {("order-1", "1")}
+            held = sync._stock_positions[ACCOUNT]
+            assert {key[1]: p.quantity for key, p in held.items()} == {
+                margin: 5,
+                short: 1,
+            }
+
+    def test_smart_sync_checks_an_unexplained_answer(self, server):
+        """A late answer is corrected without another call of list_positions."""
+        with PositionSync(server.api, sync_threshold=60) as sync:
+            server.held = 3
+            assert held(sync) == 3
+            sync._executor.submit(lambda: None).result()
+            server.held = 4
+            assert idle(sync)
+            assert sum(p.quantity for p in sync._get_local_positions()) == 4
+
+    def test_smart_sync_asks_again_after_a_partial_answer(self, server):
+        """Missed deals are old, so they do not keep smart sync from asking."""
+        with PositionSync(server.api, sync_threshold=60) as sync:
+            server.answer = server.status(Status.PartFilled, [("1", 1), ("2", 1)])
+            sync._query_trades(server.account)
+            for quantity in (1, 2):
+                server.held = quantity
+                assert held(sync) == quantity
+                sync._executor.submit(lambda: None).result()
 
     def test_margin_sells_missing_from_the_answer_hold_back_cash(self, server, sync):
         """Two margin lots sold, one bought back and one bought in cash."""

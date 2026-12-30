@@ -14,6 +14,7 @@ from typing import (
     Callable,
     cast,
 )
+import copy
 import datetime
 import re
 import threading
@@ -2152,8 +2153,7 @@ class PositionSync:
                     # The answer has the oldest of the missed deals, if any. The
                     # others are still to be counted when their reports come.
                     contained = self._oldest_deals(
-                        missed_deals.get(book, {}),
-                        self._moved(account, book, positions),
+                        account, book, missed_deals.get(book, {}), positions
                     )
                     if contained is not None:
                         covered[book] = contained
@@ -2167,62 +2167,127 @@ class PositionSync:
                         account, book, books, missed_deals, positions
                     )
                 }
-                # Its offsets would include all deals, so count some of them instead.
-                partial = {
-                    book
-                    for book in books
-                    if len(covered.get(book, {})) < len(missed_deals.get(book, {}))
+                rest = {
+                    book: {
+                        deal: quantity
+                        for deal, quantity in missed_deals[book].items()
+                        if deal not in covered[book]
+                    }
+                    for book in books & set(missed_deals)
                 }
-                self._take_answer(account, books - partial, positions, covered)
-                for book in partial:
-                    self._count_missed_deals(account, covered[book])
+                positions = self._without_offsets(account, positions, rest)
+                self._take_answer(account, books, positions, covered)
+                if account.account_type == AccountType.Stock:
+                    # Check them once the reports of the others have come.
+                    self._stale_offsets.setdefault(account_key, set()).update(
+                        book for book, deals in rest.items() if deals
+                    )
                 done = {deal for book in books for deal in covered.get(book, {})}
-                if changed - books or missed - done:
+                # An answer without a deal to explain it may just be late.
+                if changed - books or missed - done or books - set(missed_deals):
                     self._suspect_positions.add(account_key)
                     self._recovery.request(
                         account_key, POSITION_QUIET_SECONDS, forced=True
                     )
 
-    @staticmethod
     def _oldest_deals(
-        deals: Dict[Tuple[str, str], int], moved: int
+        self,
+        account: Account,
+        book: Book,
+        deals: Dict[Tuple[str, str], int],
+        positions: Positions,
     ) -> Optional[Dict[Tuple[str, str], int]]:
-        """Return the oldest deals that add up to ``moved``, or None if there are none.
+        """Return the oldest of these deals that give the answer, or None.
 
-        If several do, the most are taken: those in between cancel out, so the lots
-        are right whether or not the answer had them.
+        If several numbers of deals do, the most are taken: those in between cancel
+        out, so the lots are right whether or not the answer had them.
         """
-        items, total, count = list(deals.items()), 0, 0
+        moved = self._moved(account, book, positions)
+        items, total, counts = list(deals.items()), 0, []
         for number, (_deal, quantity) in enumerate(items, 1):
             total += quantity
             if total == moved:
-                count = number
-        return dict(items[:count]) if count else None
+                counts.append(number)
+        if not counts:
+            return None
+        count = counts[-1]
+        if len(counts) > 1 and account.account_type == AccountType.Stock:
+            # Margin and short may differ although their sum does not.
+            wanted = self._rows(book, positions)
+            count = next(
+                (
+                    number
+                    for number in reversed(counts)
+                    if self._after_deals(account, book, dict(items[:number])) == wanted
+                ),
+                count,
+            )
+        return dict(items[:count])
 
-    def _count_missed_deals(
-        self, account: Account, deals: Dict[Tuple[str, str], int]
-    ) -> None:
-        """Apply missed deals to the local positions as their reports would."""
+    def _rows(self, book: Book, positions: Positions) -> Set[Tuple]:
+        return {
+            (key, p.direction, p.quantity)
+            for key, p in positions.items()
+            if self._book(p) == book and p.quantity
+        }
+
+    def _after_deals(
+        self, account: Account, book: Book, deals: Dict[Tuple[str, str], int]
+    ) -> Set[Tuple]:
+        """Return what a book would be after these deals, without changing it."""
         account_key = self._get_account_key(account)
+        trial = copy.copy(self)
+        trial._last_deal_time = {}
+        trial._stock_positions = {
+            account_key: {
+                key: copy.copy(p)
+                for key, p in self._stock_positions.get(account_key, {}).items()
+                if self._book(p) == book
+            }
+        }
         with self._trade_lock:
-            trades = [
-                (self._trades[account_key, order_id], abs(quantity))
+            orders = [
+                (self._trades[account_key, order_id].order, abs(quantity))
                 for (order_id, _seq), quantity in deals.items()
             ]
-        for trade, quantity in trades:
-            code, action = (
-                trade.contract.code,
-                self._normalize_direction(cast(str, trade.order.action)),
+        for order, quantity in orders:
+            trial._update_stock_position(
+                account, book[0], order.action, quantity, 0.0, order.order_cond
             )
-            if account.account_type == AccountType.Stock:
-                cond = self._normalize_cond(trade.order.order_cond)
-                self._update_stock_position(account, code, action, quantity, 0.0, cond)
-            else:
-                self._update_futures_position(account, code, action, quantity, 0.0)
-        self._position_deals.setdefault(account_key, set()).update(deals)
-        self._position_revisions[account_key] = (
-            self._position_revisions.get(account_key, 0) + 1
-        )
+        return self._rows(book, trial._stock_positions[account_key])
+
+    def _without_offsets(
+        self, account: Account, positions: Positions, rest: MissedDeals
+    ) -> Positions:
+        """Return the answer with offsets that leave out the deals it does not have."""
+        if account.account_type != AccountType.Stock or not any(rest.values()):
+            return positions
+        account_key = self._get_account_key(account)
+        trades_sum = dict(self._sum_yd_offsets(account))
+        with self._trade_lock:
+            for deals in rest.values():
+                for (order_id, _seq), quantity in deals.items():
+                    trade = self._trades[account_key, order_id]
+                    key = (
+                        trade.contract.code,
+                        trade.order.order_cond,
+                        trade.order.action,
+                    )
+                    trades_sum[key] = trades_sum.get(key, 0) - abs(quantity)
+        result: Dict[Tuple[str, StockOrderCond], StockPosition] = {}
+        stocks = cast(Dict[Tuple[str, StockOrderCond], StockPosition], positions)
+        for row, position in stocks.items():
+            position = copy.copy(position)
+            if rest.get(self._book(position)):
+                position.yd_offset_quantity = self._calculate_yd_offset_for_position(
+                    position.code,
+                    position.cond,
+                    position.direction,
+                    position.yd_quantity,
+                    trades_sum,
+                )
+            result[row] = position
+        return result
 
     def _convert_api_positions(
         self, api_positions, account: Account
