@@ -191,6 +191,7 @@ sj_sync 不會把組合單（combo）的委託／成交回報投影到 Trade；�
   會建立新的 Trade，不會改到舊的。
 - 在連線事件 callback 裡呼叫 `sync_from_api()` 會立刻返回，等 callback 結束後在背景
   執行。callback 執行期間無法得知又斷線，所以 callback 請盡快結束。
+  不要在 callback 裡等部位更新，也不要用當下讀到的部位下單。
 - 查詢沒有回應時，`sync_from_api()` 會停止並保留本地資料，之後在背景補完。自動補正
   第一次只等 5 秒，即使 `timeout` 設得更長。
 - 你自己的程式在重連期間送出的請求仍可能讓 Python 卡住，請等到事件 13 之後再送。

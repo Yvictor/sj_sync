@@ -28,14 +28,43 @@ def trade_deals(trade: Trade) -> List[Deal]:
     return list(deals) if isinstance(deals, (list, tuple)) else []
 
 
+def _day_of(moment: datetime.datetime) -> datetime.date:
+    taipei = datetime.timezone(datetime.timedelta(hours=8))
+    shifted = moment.astimezone(taipei) - datetime.timedelta(hours=6, minutes=40)
+    return shifted.date()
+
+
 def trading_day() -> datetime.date:
     """Return the day that reports received now belong to.
 
     The night session ends at 05:00 and the servers start a new day before 08:00.
     """
-    taipei = datetime.timezone(datetime.timedelta(hours=8))
-    shifted = datetime.datetime.now(taipei) - datetime.timedelta(hours=6, minutes=40)
-    return shifted.date()
+    return _day_of(datetime.datetime.now(datetime.timezone.utc))
+
+
+def is_past_deal(deal: Deal) -> bool:
+    """Return whether a deal is from an earlier day.
+
+    Shioaji keeps the Trades of earlier days while a program runs overnight.
+    """
+    ts = deal.ts
+    if not isinstance(ts, (int, float)) or not 1e9 < ts < 1e11:
+        return False  # Not a time in seconds, so assume it is of today.
+    moment = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc)
+    return _day_of(moment) < trading_day()
+
+
+def today_quantity(trade: Trade) -> int:
+    """Return how much of a Trade was filled today."""
+    quantity = trade.status.deal_quantity
+    if not isinstance(quantity, int):
+        return 0
+    past = sum(
+        deal.quantity
+        for deal in trade_deals(trade)
+        if isinstance(deal.quantity, int) and is_past_deal(deal)
+    )
+    return max(quantity - past, 0)
 
 
 def order_number(value: object) -> str:

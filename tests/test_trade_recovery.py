@@ -1936,7 +1936,7 @@ class TestPositionConfirmation:
             version = sync._position_version(ACCOUNT)
             server.held = 2
             sync._sync_account_positions(server.account, refresh_trades=False)
-            sync._replace_if_current(server.account, [], version)
+            sync._replace_if_current(server.account, [], version, set())
             assert sum(p.quantity for p in sync._get_local_positions()) == 2
 
     def test_manual_sync_queries_every_signed_account(self, server, sync):
@@ -1952,6 +1952,8 @@ class TestPositionConfirmation:
             ([("Sell", 2, "Cancelled", "Common")], 2),
             ([("Buy", 2, "Filled", "Common"), ("Sell", 2, "Filled", "Common")], 0),
             ([("Sell", 2, "Filled", "Common"), ("Buy", 2, "Filled", "Common")], 2),
+            # Yesterday's lots cannot be used up twice.
+            ([("Sell", 3, "Filled", "Common"), ("Buy", 3, "Filled", "Common")], 2),
             (
                 [("Buy", 1, "Filled", "Common")]
                 + [("Sell", 1, "Filled", "Common")] * 2,
@@ -1982,8 +1984,106 @@ class TestPositionConfirmation:
                 )
             )
         server.api.list_trades.side_effect = lambda: trades
-        offsets = sync._sum_yd_offsets(server.account)
-        assert offsets.get(("2330", StockOrderCond.Cash, Action.Sell), 0) == offset
+        cash = StockOrderCond.Cash
+        used = sync._calculate_yd_offset_for_position(
+            "2330", cash, Action.Buy, 2, sync._sum_yd_offsets(server.account)
+        )
+        assert used == offset
+
+    def test_deals_of_yesterday_do_not_count_today(self, server, monkeypatch):
+        """Shioaji keeps old Trades while a program runs overnight."""
+        make, margin = TestRepeatedDisconnection, StockOrderCond.MarginTrading
+        old = make.filled(server, "1", Action.Sell, margin)
+        old.status.deals[0].ts = time.time() - 86400
+        new = make.filled(server, "2", Action.Sell, margin)
+        new.status.deals[0].ts = time.time()
+        rows = [make.row(2, 2, margin)]
+        trades = [old]
+        server.api.list_trades.side_effect = lambda: list(trades)
+        server.api.list_positions.side_effect = lambda **_kwargs: list(rows)
+        server.api.update_status.side_effect = lambda *_args, **_kwargs: None
+
+        def left(sync):
+            return [
+                (p.quantity, p.yd_remaining_quantity) for p in sync.list_positions()
+            ]
+
+        with PositionSync(server.api) as sync:
+            assert left(sync) == [(2, 2)]
+            server.api.quote.emit(12)
+            trades.append(new)
+            rows[:] = [make.row(1, 2, margin)]
+            server.api.quote.emit(13)
+            assert wait_until(lambda: left(sync) == [(1, 1)])
+            assert wait_until(lambda: idle(sync))
+            assert left(sync) == [(1, 1)]
+
+    @pytest.mark.parametrize("same_stock", [False, True])
+    def test_deals_going_on_do_not_keep_a_wrong_position(
+        self, server, sync, monkeypatch, same_stock
+    ):
+        """Only deals of the same stock put an answer in doubt, and only for a while."""
+        monkeypatch.setattr(position_sync_module, "POSITION_SETTLE_SECONDS", 0.3)
+        monkeypatch.setattr(position_sync_module, "POSITION_WAIT_SECONDS", 0.05)
+        server.held = 3
+        sync._suspect_positions.add(ACCOUNT)
+        sync._recovery.request(ACCOUNT, 0, forced=True)
+        code = "2330" if same_stock else "2317"
+        for number in range(1, 13):  # Longer than all rechecks take.
+            server.report(
+                OrderState.StockDeal,
+                {
+                    "trade_id": f"x-{number}",
+                    "seqno": f"{number:06}",
+                    "ordno": f"B{number:04}000",
+                    "exchange_seq": str(number),
+                    "broker_id": "9100",
+                    "account_id": "1234567",
+                    "action": "Buy",
+                    "code": code,
+                    "order_cond": "Cash",
+                    "order_lot": "Common",
+                    "price": 100.0,
+                    "quantity": 1,
+                    "ts": time.time(),
+                },
+            )
+            server.held += same_stock
+            time.sleep(0.1)
+        lots = {p.code: p.quantity for p in sync.list_positions()}
+        if not same_stock:
+            assert lots["2330"] == 3
+        assert wait_until(lambda: held(sync) == server.held)
+
+    @pytest.mark.parametrize("behind", [True, False])
+    def test_margin_and_short_that_cancel_out(self, server, sync, behind):
+        """A margin sell and a short cover leave the net quantity unchanged."""
+        make = TestRepeatedDisconnection
+        margin, short = StockOrderCond.MarginTrading, StockOrderCond.ShortSelling
+        left = 2 if behind else 1
+
+        def lots(cond, quantity):
+            return StockPosition(
+                code="2330",
+                direction=Action.Sell if cond == short else Action.Buy,
+                quantity=quantity,
+                yd_quantity=2,
+                yd_offset_quantity=2 - quantity,
+                cond=cond,
+            )
+
+        trades = {
+            "1": make.filled(server, "1", Action.Sell, margin),
+            "2": make.filled(server, "2", Action.Buy, short),
+        }
+        sync._trades = {(ACCOUNT, f"order-{n}"): t for n, t in trades.items()}
+        sync._ledgers = {}
+        server.api.list_trades.side_effect = lambda: list(trades.values())
+        answer = {("2330", cond): lots(cond, left) for cond in (margin, short)}
+        sync._stock_positions[ACCOUNT] = copy.deepcopy(answer)
+        missed = {("2330", False): {("order-1", "1"): -1, ("order-2", "2"): 1}}
+        covered = sync._repair_offsets(server.account, missed, answer)
+        assert bool(covered) is not behind
 
 
 @live_sync_only

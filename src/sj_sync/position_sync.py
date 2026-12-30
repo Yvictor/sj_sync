@@ -47,6 +47,8 @@ from .ledger import (
     deal_seq,
     order_number,
     trade_deals,
+    is_past_deal,
+    today_quantity,
     trading_day,
 )
 from .models import StockPosition, FuturesPosition, AccountDict
@@ -177,7 +179,9 @@ class PositionSync:
         # Deals already contained in the local positions of each account.
         self._position_deals: Dict[str, Deals] = {}
         # An answer that no known deal explains, waiting to be confirmed.
-        self._unconfirmed_positions: Dict[str, Positions] = {}
+        self._unconfirmed_positions: Dict[str, Dict[Book, Positions]] = {}
+        # When each code was last dealt, by account.
+        self._last_code_deal: Dict[str, Dict[str, float]] = {}
         # Stocks whose yesterday offsets came from an incomplete list of Trades.
         self._stale_offsets: Dict[str, Set[Book]] = {}
         self._unexplained_until: Dict[str, float] = {}
@@ -711,11 +715,13 @@ class PositionSync:
             with self._trade_lock:
                 if key in self._discarded_order_keys:
                     return
-                if key not in self._trades and not self._trade_sync_closed.is_set():
-                    self._trades[key] = self._build_external_trade(state, data)
+                if not self._trade_sync_closed.is_set():
+                    if key not in self._trades:
+                        self._trades[key] = self._build_external_trade(state, data)
+                    # Under one lock, so that nobody sees the Trade half built.
+                    self._project_order_event(data)
 
             if not self._trade_sync_closed.is_set():
-                self._project_order_event(data)
                 self._replay_deferred_deals(key)
                 self._notify_user_callback(state, data)
                 self._replay_pending_order_events(key)
@@ -1092,8 +1098,14 @@ class PositionSync:
             }
             self._take_answer(account, explained, positions, missed_deals)
             changed -= explained
-            answer = {k: p for k, p in positions.items() if self._book(p) in changed}
-            unconfirmed = self._unconfirmed_positions.pop(account_key, None)
+            answers = {
+                book: cast(
+                    Positions,
+                    {k: p for k, p in positions.items() if self._book(p) == book},
+                )
+                for book in changed
+            }
+            unconfirmed = self._unconfirmed_positions.pop(account_key, {})
             if not changed:
                 if explained or suspect:
                     return RecoveryResult.RECHECK
@@ -1102,13 +1114,28 @@ class PositionSync:
                 return (
                     RecoveryResult.RECHECK if missed or stale else RecoveryResult.DONE
                 )
-            if answer == unconfirmed and now - last_deal > POSITION_SETTLE_SECONDS:
-                self._take_answer(account, changed, positions, missed_deals)
+            dealt = self._last_code_deal.get(account_key, {})
+            busy = {
+                book
+                for book in changed
+                if now - dealt.get(book[0], float("-inf")) <= POSITION_SETTLE_SECONDS
+            }
+            # Either side may be behind. Believe an answer given twice, unless the
+            # same code was dealt lately. Deals of other codes do not matter.
+            doubted = busy | {
+                book for book in changed if unconfirmed.get(book) != answers[book]
+            }
+            doubted_codes = {book[0] for book in doubted}
+            settled = {book for book in changed if book[0] not in doubted_codes}
+            if settled:
+                self._take_answer(account, settled, positions, missed_deals)
                 self._unexplained_until[account_key] = now + UNEXPLAINED_SECONDS
-            elif not final:
-                # Either side may be behind. Believe an answer given twice.
-                self._unconfirmed_positions[account_key] = answer
-        return RecoveryResult.RECHECK
+            if doubted and (busy or not final):
+                self._unconfirmed_positions[account_key] = {
+                    book: answers[book] for book in changed - settled
+                }
+        # Do not give up on a code while its deals keep the answer in doubt.
+        return RecoveryResult.WAIT if final and busy else RecoveryResult.RECHECK
 
     @staticmethod
     def _book(position: Union[StockPosition, FuturesPosition]) -> Book:
@@ -1241,7 +1268,7 @@ class PositionSync:
         def dealt(trades: Iterable[Trade]) -> Dict[Tuple, int]:
             total: Dict[Tuple, int] = {}
             for trade in trades:
-                order, quantity = trade.order, trade.status.deal_quantity
+                order, quantity = trade.order, today_quantity(trade)
                 if quantity and self._get_account_key(order.account) == account_key:
                     kind = (self._trade_book(trade), order.action, order.order_cond)
                     total[kind] = total.get(kind, 0) + quantity
@@ -1300,48 +1327,60 @@ class PositionSync:
         if incomplete is None:
             return set()
         answer = cast(Dict[Tuple[str, StockOrderCond], StockPosition], positions)
-        opened: Dict[Book, int] = {}
-        for position in answer.values():
-            book, sign = self._book(position), -1
-            if position.direction == Action.Buy:
-                sign = 1
-            opened[book] = opened.get(book, 0) + sign * (
-                position.quantity - position.yd_quantity
-            )
-        held = set(opened)
-        net = dict.fromkeys(books, 0)
+        held = {self._book(position) for position in answer.values()}
+        today: Dict[Tuple[str, StockOrderCond, Action], int] = {}
         with self._trade_lock:
             for key, trade in self._trades.items():
-                if key[0] != account_key or self._trade_book(trade) not in books:
-                    continue
-                book, order = self._trade_book(trade), trade.order
-                quantity = trade.status.deal_quantity
-                if order.action != Action.Buy:
-                    quantity = -quantity
-                net[book] += quantity
-                # Margin sells and short covers only close yesterday's lots. Once all
-                # are closed the answer has no row that tells how many there were.
-                if (book[0], order.order_cond) not in answer and (
-                    order.order_cond,
-                    order.action,
-                ) in (
-                    (StockOrderCond.MarginTrading, Action.Sell),
-                    (StockOrderCond.ShortSelling, Action.Buy),
-                ):
-                    opened[book] = opened.get(book, 0) + quantity
+                if key[0] == account_key and self._trade_book(trade) in books:
+                    order = trade.order
+                    kind = (trade.contract.code, order.order_cond, order.action)
+                    today[kind] = today.get(kind, 0) + today_quantity(trade)
         # A book that was closed out is missing from the answer. So is one whose
         # deals the server does not show yet; only the last answer decides.
         right = {
             book
             for book in books - incomplete
             if (
-                net[book] == opened.get(book, 0)
+                self._adds_up(book, answer, today)
                 and (book in held or not sum(missed_deals.get(book, {}).values()))
             )
             or (final and book not in held)
         }
         self._take_answer(account, right, positions, missed_deals)
         return {deal for book in right for deal in missed_deals.get(book, {})}
+
+    @staticmethod
+    def _adds_up(
+        book: Book,
+        answer: Dict[Tuple[str, StockOrderCond], StockPosition],
+        today: Dict[Tuple[str, StockOrderCond, Action], int],
+    ) -> bool:
+        """Return whether yesterday's lots and today's deals give the answer."""
+        code, is_cash = book
+        if is_cash:
+            cash = answer.get((code, StockOrderCond.Cash))
+            opened = 0
+            if cash is not None:
+                opened = cash.quantity - cash.yd_quantity
+                opened = opened if cash.direction == Action.Buy else -opened
+            bought = today.get((code, StockOrderCond.Cash, Action.Buy), 0)
+            return (
+                bought - today.get((code, StockOrderCond.Cash, Action.Sell), 0)
+                == opened
+            )
+
+        def offset(cond: StockOrderCond, opens: Action, closes: Action) -> int:
+            """Return how many lots must have been day traded for this row."""
+            closed = today.get((code, cond, closes), 0)
+            row = answer.get((code, cond))
+            # Margin sells and short covers only close yesterday's lots. Once all are
+            # closed the answer has no row that tells how many there were.
+            left = -closed if row is None else row.quantity - row.yd_quantity
+            return today.get((code, cond, opens), 0) - closed - left
+
+        margin = offset(StockOrderCond.MarginTrading, Action.Buy, Action.Sell)
+        short = offset(StockOrderCond.ShortSelling, Action.Sell, Action.Buy)
+        return margin == short and margin >= 0
 
     def _position_version(self, account_key: str) -> Tuple[int, int]:
         """Return a value that changes when a running position query is outdated."""
@@ -1674,7 +1713,7 @@ class PositionSync:
             if self._get_account_key(order.account) != self._get_account_key(account):
                 continue
             lot = self._enum_value(getattr(order, "order_lot", ""))
-            quantity = trade.status.deal_quantity
+            quantity = today_quantity(trade)
             if (
                 not hasattr(order, "order_cond")
                 or not isinstance(quantity, int)
@@ -1685,7 +1724,11 @@ class PositionSync:
                 key = (trade.contract.code, order.order_cond, order.action)
                 odd[key] = odd.get(key, 0) + quantity
                 continue
-            deals = [(deal.ts, deal.quantity) for deal in trade_deals(trade)]
+            deals = [
+                (deal.ts, deal.quantity)
+                for deal in trade_deals(trade)
+                if not is_past_deal(deal)
+            ]
             sizes = [size for _ts, size in deals if isinstance(size, int)]
             if len(sizes) != len(deals) or sum(sizes) != quantity:
                 deals = [(0.0, quantity)]
@@ -1738,6 +1781,9 @@ class PositionSync:
 
         # Get total opposite direction quantity (default 0 if no trades)
         yd_offset = trades_sum.get(key, 0)
+        if self._live_trade_sync_enabled:
+            # Selling more than that and buying it back did not use up more.
+            yd_offset = min(yd_offset, yd_quantity)
 
         return yd_offset
 
@@ -1987,6 +2033,7 @@ class PositionSync:
         account_key = self._get_account_key(query_account)
         last_deal_before_query = self._last_deal_time.get(account_key)
         version = self._position_version(account_key)
+        known_deals = self._known_deals(account_key)
 
         # Query API
         try:
@@ -2025,6 +2072,7 @@ class PositionSync:
             api_positions_pnl,
             local_positions,
             version,
+            known_deals,
         )
 
         return result
@@ -2035,6 +2083,7 @@ class PositionSync:
         api_positions_pnl: list,
         local_positions: Union[List[StockPosition], List[FuturesPosition]],
         version: Optional[Tuple[int, int]] = None,
+        known_deals: Optional[Deals] = None,
     ) -> None:
         """Background thread to compare and sync positions.
 
@@ -2043,11 +2092,14 @@ class PositionSync:
             api_positions_pnl: API positions result
             local_positions: Local positions snapshot (captured before thread execution)
             version: Position version before the query, to discard outdated answers
+            known_deals: Deals known before the query
         """
         try:
             account_key = self._get_account_key(query_account)
             if self._live_trade_sync_enabled and version is not None:
-                self._replace_if_current(query_account, api_positions_pnl, version)
+                self._replace_if_current(
+                    query_account, api_positions_pnl, version, known_deals or set()
+                )
                 return
             if query_account.account_type == AccountType.Stock:
                 stock_local = [
@@ -2063,11 +2115,14 @@ class PositionSync:
             logger.error(f"Error in background position sync: {e}")
 
     def _replace_if_current(
-        self, account: Account, api_positions_pnl: list, version: Tuple[int, int]
+        self,
+        account: Account,
+        api_positions_pnl: list,
+        version: Tuple[int, int],
+        known_deals: Deals,
     ) -> None:
         """Apply a smart-sync answer unless a deal or another query came later."""
         account_key = self._get_account_key(account)
-        known_deals = self._known_deals(account_key)
         positions = self._build_positions(account, api_positions_pnl, False)
         with self._positions_lock:
             if version != self._position_version(account_key):
@@ -2075,6 +2130,12 @@ class PositionSync:
             elif self._changed_books(account, positions):
                 logger.warning(f"Local positions of {account_key} differed from API")
                 self._replace_positions(account, positions, known_deals)
+                if self._known_deals(account_key) - known_deals:
+                    # Found meanwhile, and the answer may have them or not.
+                    self._suspect_positions.add(account_key)
+                    self._recovery.request(
+                        account_key, POSITION_QUIET_SECONDS, forced=True
+                    )
 
     def _convert_api_positions(
         self, api_positions, account: Account
@@ -2398,6 +2459,8 @@ class PositionSync:
                     self._position_revisions.get(account_key, 0) + 1
                 )
                 now = self._last_deal_monotonic[account_key] = time.monotonic()
+                code = data.get("full_code") or data["code"]
+                self._last_code_deal.setdefault(account_key, {})[code] = now
                 self._position_deals.setdefault(account_key, set()).add(deal)
                 if now < self._unexplained_until.get(account_key, 0.0):
                     self._recovery.request(

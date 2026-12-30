@@ -202,7 +202,8 @@ recovers from this automatically, with nothing to configure:
   when its order number, side or trading day shows that it is a different one.
 - `sync_from_api()` called inside your session event callback returns at once and
   runs in the background after the callback returns. A second disconnection cannot be
-  noticed while the callback runs, so keep that callback short.
+  noticed while the callback runs, so keep that callback short. Do not wait for correct
+  positions inside it, and do not place orders from the positions you read there.
 - If a query gets no answer, `sync_from_api()` stops, keeps the local state and
   finishes in the background. Automatic recovery first waits 5 seconds for an answer,
   even when `timeout` is longer.
