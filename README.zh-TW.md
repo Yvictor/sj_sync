@@ -166,6 +166,44 @@ sj_sync 不會把組合單（combo）的委託／成交回報投影到 Trade；�
 `trade.status.modified_price`。後續刪單、減量或失敗操作都不會清除這個值，
 行為與 `api.update_status()` 回傳的 Trade 一致。
 
+#### 斷線後自動補正（Shioaji 1.2.x 與 1.3.x）
+
+斷線期間的回報不會重送。`PositionSync` 會自動補正，不需要任何設定：
+
+- Shioaji 重連後，會對每個已簽署的證券與期貨帳戶查詢 `api.update_status()` 與
+  `api.list_positions()`，約 5 秒後再查一次，並更新你手上原本的 Trade 物件。
+- 回報的 `event_id` 顯示前面有漏，或回報一直找不到對應的委託時，也會補查該帳戶。
+- 伺服器還沒顯示完整結果時，會在 5、10、30、60 秒後再查，之後停止；查詢失敗會
+  拉長間隔重試。只有同一檔持續成交、一時無法判斷部位對錯時會繼續查，間隔
+  逐步拉長到 60 秒，成交停下來並確認後就結束。
+- 重連期間不送查詢；這時 `list_positions()` 回傳本地部位，`sync_from_api()` 會等
+  連線恢復後才執行。
+- 同一筆成交或取消，查詢和回報都收到時只計算一次。
+- 查到的部位如果無法用已知成交解釋，要連續兩次結果相同才會取代本地部位。
+- 每個 `api` 只建立一個 `PositionSync`。Shioaji 只有一個 order callback，只有最後
+  建立的會收到回報。
+- 漏掉的回報**不會**補送到你的 order callback，只會補正 Trade 與部位。
+- 你自己的連線事件 callback 照常運作，不論在建立 `PositionSync` 之前或之後設定。
+- Shioaji 約 1 分鐘連不上就會停止重連，請重新登入後呼叫 `sync.sync_from_api()`。
+- 不包含組合單的 Trade。
+- 其他通路下的期貨單編號都是 `000000`，共用同一個 id。查詢會把它們混在一起，所以
+  只依回報更新。
+- 委託 id 可能重複使用，同一天也可能。委託書號、買賣別或交易日顯示是另一筆委託時，
+  會建立新的 Trade，不會改到舊的。
+- 在連線事件 callback 裡呼叫 `sync_from_api()` 會立刻返回，等 callback 結束後在背景
+  執行。callback 執行期間無法得知又斷線，所以 callback 請盡快結束。
+  不要在 callback 裡等部位更新，也不要用當下讀到的部位下單。
+- 查詢沒有回應時，`sync_from_api()` 會停止並保留本地資料，之後在背景補完。自動補正
+  第一次只等 5 秒，即使 `timeout` 設得更長。
+- 你自己的程式在重連期間送出的請求仍可能讓 Python 卡住，請等到事件 13 之後再送。
+- 請在連線正常時建立 `PositionSync`。建立前就已發生的斷線無法偵測，這時查詢可能讓
+  Python 卡住最多約一分鐘。
+- 如果每次查詢持倉時都剛好有成交，漏掉的成交要等交易稍停才會補進本地持倉。
+- 無法取得連線事件時（會記錄 warning），不會自動補正。
+
+全新安裝 Shioaji 1.2.x 或 1.3.x 時，請一併安裝 `"sentry-sdk<3"`；搭配
+`sentry-sdk` 3.1.0 時 `import shioaji` 會失敗。
+
 Shioaji 1.4 以上版本會明確停用 Trade 主動同步。Shioaji 1.5+ 回傳沒有穩定
 object identity 的唯讀 Trade snapshots，因此需由 Shioaji Rust core 實作此能力。
 部位同步與 `sync.list_trades()` 仍可使用，初始化時會記錄功能停用 warning。

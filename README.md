@@ -170,6 +170,56 @@ price. The latest successful modified price is stored in
 operations preserve that value, matching the Trade returned by
 `api.update_status()`.
 
+#### Recovery after a disconnection (Shioaji 1.2.x and 1.3.x)
+
+Reports sent while the connection is down are never sent again. `PositionSync`
+recovers from this automatically, with nothing to configure:
+
+- After Shioaji reconnects, every signed stock and futures account is queried with
+  `api.update_status()` and `api.list_positions()`, and once more about five
+  seconds later. The Trade objects you already hold are updated.
+- The same recovery runs for an account when a report's `event_id` shows that
+  earlier reports were skipped, or when a report's order stays unknown.
+- If the server does not show everything yet, it is asked again after 5, 10, 30 and
+  60 seconds, then no more. Failed queries are retried with an increasing delay.
+  Only while deals of the same code keep coming and leave its position in doubt does it
+  go on, at intervals that grow to 60 seconds, until they stop and the answer is confirmed.
+- Nothing is queried while Shioaji is reconnecting. `list_positions()` then returns
+  local positions, and `sync_from_api()` runs once the connection is back.
+- A deal or cancellation seen by both a query and a report is counted once.
+- A position answer that no known deal explains replaces the local position only
+  after the server gives the same answer twice.
+- Use one `PositionSync` per `api`. Shioaji has a single order callback, so only the
+  last one created receives reports.
+- Missed reports are **not** replayed to your order callback. Only Trade and
+  position state is repaired.
+- Your own session event callback keeps working, whether it is set before or after
+  `PositionSync` is created.
+- Shioaji stops reconnecting after about one minute. Log in again, then call
+  `sync.sync_from_api()`.
+- Combo order Trades are not covered.
+- Futures orders placed through other channels all have the number `000000` and share
+  one ID. They are updated from reports only, because a query mixes them up.
+- Order IDs can be used again, even on the same day. A new order gets its own Trade
+  when its order number, side or trading day shows that it is a different one.
+- `sync_from_api()` called inside your session event callback returns at once and
+  runs in the background after the callback returns. A second disconnection cannot be
+  noticed while the callback runs, so keep that callback short. Do not wait for correct
+  positions inside it, and do not place orders from the positions you read there.
+- If a query gets no answer, `sync_from_api()` stops, keeps the local state and
+  finishes in the background. Automatic recovery first waits 5 seconds for an answer,
+  even when `timeout` is longer.
+- Requests that your own code sends while Shioaji is reconnecting can still freeze
+  Python. Wait for event 13 before you send any.
+- Create `PositionSync` while connected. A disconnection that began before cannot be
+  detected, and querying then can freeze Python for up to a minute.
+- If deals arrive during every position query, a missed deal stays out of the local
+  positions until there is a short pause.
+- Without session events (a warning is logged) nothing is recovered automatically.
+
+On a new installation of Shioaji 1.2.x or 1.3.x, also install `"sentry-sdk<3"`;
+`import shioaji` fails with `sentry-sdk` 3.1.0.
+
 Live Trade synchronization is intentionally disabled on Shioaji 1.4 and later.
 Shioaji 1.5+ returns immutable Trade snapshots without stable object identity;
 that behavior must be implemented by Shioaji's Rust core. Position syncing and

@@ -45,5 +45,9 @@ A Native Trade materialized from current API state without a stable object ident
 _Avoid_: Tracked Trade Reference
 
 **Reconciliation**:
-Recovery of authoritative Trade state through `update_status()` after startup, reconnection, or suspected missed reports.
+Recovery of authoritative Trade state through `update_status()` after startup, reconnection, or suspected missed reports. After reconnection or a Report Gap it runs automatically, includes positions, and never moves reported quantities backwards.
 _Avoid_: Polling, live update
+
+**Report Gap**:
+One or more skipped sequence numbers in the `event_id` of one account, report kind, and relay round. A new round is not a gap.
+_Avoid_: Lost connection, duplicate report

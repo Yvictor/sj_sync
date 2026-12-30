@@ -388,7 +388,8 @@ def test_initialization_tracks_trades_after_one_status_reconciliation(mock_api):
     sync = PositionSync(mock_api)
 
     assert sync.list_trades()[0] is native_trade
-    mock_api.update_status.assert_called_once()
+    accounts = [call.args[0] for call in mock_api.update_status.call_args_list]
+    assert accounts == [mock_api.stock_account, mock_api.futopt_account]
 
 
 def test_manual_reconciliation_replays_a_deferred_deal(mock_api):
