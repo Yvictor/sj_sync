@@ -1075,21 +1075,24 @@ class PositionSync:
                 return RecoveryResult.WAIT
             self._position_wait_since.pop(account_key, None)
             missed = known - self._position_deals.get(account_key, set())
-            missed_deals = self._missed_deals(account_key, missed)
+            missed_deals = self._missed_deals(account, missed)
             changed = self._changed_books(account, positions)
             explained = self._explained(account, missed_deals, positions) & changed
+            # Margin lots turned into cash lots must not vanish in between.
+            unclear = {book[0] for book in changed - explained}
+            explained = {book for book in explained if book[0] not in unclear}
             self._take_answer(account, explained, positions, missed_deals)
             changed -= explained
             answer = {k: p for k, p in positions.items() if self._book(p) in changed}
             unconfirmed = self._unconfirmed_positions.pop(account_key, None)
-            if not changed:
-                if explained:
-                    return RecoveryResult.RECHECK
-                if account_key in self._suspect_positions and not final:
-                    return RecoveryResult.RECHECK
-                self._suspect_positions.discard(account_key)
+            suspect = account_key in self._suspect_positions and not final
+            if not suspect:
                 # Without a missed deal, local yesterday offsets are right too.
                 missed -= self._repair_offsets(account, missed_deals, positions, final)
+            if not changed:
+                if explained or suspect:
+                    return RecoveryResult.RECHECK
+                self._suspect_positions.discard(account_key)
                 stale = self._stale_offsets.get(account_key)
                 return (
                     RecoveryResult.RECHECK if missed or stale else RecoveryResult.DONE
@@ -1112,8 +1115,10 @@ class PositionSync:
         cond = getattr(trade.order, "order_cond", None)
         return trade.contract.code, cond == StockOrderCond.Cash
 
-    def _missed_deals(self, account_key: str, missed: Deals) -> MissedDeals:
+    def _missed_deals(self, account: Account, missed: Deals) -> MissedDeals:
         """Return the signed quantity of each missed deal, by book."""
+        account_key = self._get_account_key(account)
+        is_stock = account.account_type == AccountType.Stock
         result: MissedDeals = {}
         with self._trade_lock:
             for order_id, seq in missed:
@@ -1122,7 +1127,9 @@ class PositionSync:
                 if trade is None or ledger is None or seq not in ledger.deals:
                     continue
                 sign = 1 if trade.order.action == Action.Buy else -1
-                deals = result.setdefault(self._trade_book(trade), {})
+                book = self._trade_book(trade)
+                # A futures order may carry an order_cond that means nothing.
+                deals = result.setdefault(book if is_stock else (book[0], False), {})
                 deals[order_id, seq] = sign * ledger.deals[seq].quantity
         return result
 
@@ -1236,17 +1243,24 @@ class PositionSync:
     ) -> Deals:
         """Take over what deals closed of yesterday's lots.
 
-        The quantities already agree. Each book is checked on its own: yesterday's
-        lots plus today's deals must give the answer. Returns the deals now covered.
+        Only books whose quantities already agree are checked, each on its own:
+        yesterday's lots plus today's deals must give the answer. Returns the deals
+        now covered.
         """
         account_key = self._get_account_key(account)
+        changed = self._changed_books(account, positions)
         if account.account_type != AccountType.Stock:
             # Futures have no yesterday's lots. Deals that cancel out changed nothing.
-            even = [deals for deals in missed_deals.values() if not sum(deals.values())]
-            covered = {deal for deals in even for deal in deals}
+            covered = {
+                deal
+                for book, deals in missed_deals.items()
+                if book not in changed and not sum(deals.values())
+                for deal in deals
+            }
             self._position_deals.setdefault(account_key, set()).update(covered)
             return covered
         books = {*missed_deals, *self._stale_offsets.get(account_key, set())}
+        books -= changed
         if not books:
             return set()
         incomplete = self._incomplete_books(account)
@@ -1465,7 +1479,7 @@ class PositionSync:
                     missed = known_deals - self._position_deals.get(account_key, set())
                     # Without earlier positions nothing shows what the answer has.
                     first = account_key not in self._position_deals
-                    missed_deals = self._missed_deals(account_key, missed)
+                    missed_deals = self._missed_deals(account, missed)
                     explained = self._explained(account, missed_deals, positions)
                     if missed and (
                         first

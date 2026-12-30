@@ -978,6 +978,7 @@ class TestRepeatedDisconnection:
         assert sync._repair_offsets(account, missed, answer) == set()
         # Without a row it was closed out, or the answer is behind.
         sync._trades = {(ACCOUNT, "order-9"): sold}
+        sync._stock_positions[ACCOUNT] = {}
         assert sync._repair_offsets(account, missed, {}) == set()
         assert sync._repair_offsets(account, missed, {}, True) == {("order-9", "9")}
 
@@ -1028,6 +1029,109 @@ class TestRepeatedDisconnection:
         assert sync._repair_offsets(account, even, {}) == {("1", "1"), ("2", "2")}
         behind = {("TXFA7", False): {("3", "3"): 1}}
         assert sync._repair_offsets(account, behind, {}) == set()
+
+    @staticmethod
+    def filled(server, number, action, cond):
+        """Return the Trade of a filled one-lot order for 2330."""
+        status = server.status(Status.Filled, [(number, 1)], order_quantity=1)
+        status.id = f"order-{number}"
+        status.deals[0].ts = float(number)
+        order = SimpleNamespace(
+            id=status.id,
+            account=server.account,
+            ordno=f"A000{number}",
+            seqno=f"00000{number}",
+            quantity=1,
+            price=100.0,
+            order_cond=cond,
+            order_lot="Common",
+            action=action,
+        )
+        contract = SimpleNamespace(code="2330")
+        return SimpleNamespace(order=order, contract=contract, status=status)
+
+    @staticmethod
+    def row(quantity, yesterday, cond):
+        position = Mock(spec=SjStockPosition)
+        position.code, position.cond = "2330", cond
+        position.direction = Action.Buy
+        position.quantity, position.yd_quantity = quantity, yesterday
+        return position
+
+    @pytest.mark.parametrize("to_cash", [True, False])
+    def test_changing_margin_to_cash_never_shows_a_wrong_total(self, server, to_cash):
+        """The Trades may show only one of the two deals while positions show both."""
+        cash, margin = StockOrderCond.Cash, StockOrderCond.MarginTrading
+        before, after = (margin, cash) if to_cash else (cash, margin)
+        first, second = (before, Action.Sell), (after, Action.Buy)
+        if not to_cash:
+            first, second = second, first
+        trades, rows, totals = [], [self.row(1, 1, before)], []
+        server.api.list_trades.side_effect = lambda: list(trades)
+        server.api.list_positions.side_effect = lambda **_kwargs: list(rows)
+
+        def query(*_args, **_kwargs):
+            if server.api.update_status.call_count == 2:
+                trades.append(self.filled(server, "1", first[1], first[0]))
+            if server.api.update_status.call_count == 3:
+                trades.append(self.filled(server, "2", second[1], second[0]))
+
+        server.api.update_status.side_effect = query
+        with PositionSync(server.api) as sync:
+            server.api.quote.emit(12)
+            rows[:] = [self.row(1, 0, after)]
+            server.api.quote.emit(13)
+
+            def done():
+                held = sync.list_positions()
+                totals.append(sum(p.quantity for p in held))
+                return [p.cond for p in held] == [after]
+
+            assert wait_until(done)
+            assert set(totals) == {1}
+
+    def test_margin_offset_is_right_together_with_missed_cash(self, server):
+        cash, margin = StockOrderCond.Cash, StockOrderCond.MarginTrading
+        trades, rows = [], [self.row(2, 2, margin)]
+        server.api.list_trades.side_effect = lambda: list(trades)
+        server.api.list_positions.side_effect = lambda **_kwargs: list(rows)
+        server.api.update_status.side_effect = lambda *_args, **_kwargs: None
+        with PositionSync(server.api) as sync:
+            server.api.quote.emit(12)
+            trades += [
+                self.filled(server, "1", Action.Sell, margin),
+                self.filled(server, "2", Action.Buy, margin),
+                self.filled(server, "3", Action.Buy, cash),
+            ]
+            rows.append(self.row(1, 0, cash))
+            seen = []
+            replace = sync._replace_positions
+
+            def record(*args):
+                replace(*args)
+                seen.append({p.cond: p.yd_offset_quantity for p in args[1].values()})
+
+            sync._replace_positions = record
+            server.api.quote.emit(13)
+            assert wait_until(lambda: len(seen) >= 2)
+            assert server.api.list_positions.call_count == 2  # The first answer.
+            assert seen[1] == {margin: 1, cash: 0}
+
+    def test_futures_order_with_a_stock_condition(self, server):
+        """Shioaji's generic Order says Cash for futures too."""
+        server.account.account_type = AccountType.Future
+        account = server.account
+        with PositionSync(server.api) as sync:
+            sync._trades = {
+                (ACCOUNT, "order-1"): self.filled(
+                    server, "1", Action.Buy, StockOrderCond.Cash
+                )
+            }
+            sync._ledger((ACCOUNT, "order-1"), sync._trades[ACCOUNT, "order-1"])
+            missed = sync._missed_deals(account, {("order-1", "1")})
+            assert missed == {("2330", False): {("order-1", "1"): 1}}
+            position = SimpleNamespace(code="2330", direction=Action.Buy, quantity=1)
+            assert sync._explained(account, missed, {"2330": position}) == set(missed)
 
     @pytest.mark.parametrize("mixed", [False, True])
     @pytest.mark.parametrize("seed", [0, 1, 2, 3, 4, 125])
