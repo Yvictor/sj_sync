@@ -212,6 +212,8 @@ class PositionSync:
         self._replaced_trades: Dict[Tuple[str, str], Any] = {}
         self._trade_aliases: Dict[Tuple[str, str], List[Trade]] = {}
         self._report_sequences = ReportSequenceTracker()
+        # The connection that each account was last synced on by the caller.
+        self._synced_generation: Dict[str, int] = {}
         self._recovery = RecoveryScheduler(
             self._recoverable_account_keys, self._needs_recovery, self._recover_account
         )
@@ -1925,7 +1927,15 @@ class PositionSync:
             self._offset_basis.__dict__.setdefault("dealt", {})[account_key] = dealt
         opened: Dict[Tuple[str, Action], int] = {}
         offsets: Dict[Tuple[str, StockOrderCond, Action], int] = {}
-        for _ts, _seq, code, order, size in sorted(rows, key=lambda row: row[:2]):
+        # Reports show fractions of a second and queries may not. Deals of a second
+        # that has both kinds are only told apart by their number.
+        whole = {row[0] for row in rows if row[0] == row[0] // 1}
+
+        def when(row: Tuple) -> Tuple:
+            second = row[0] // 1
+            return (second if second in whole else row[0], row[1])
+
+        for _ts, _seq, code, order, size in sorted(rows, key=when):
             action, cond = order.action, order.order_cond
             closed = 0
             if cond == StockOrderCond.Cash:
@@ -2116,6 +2126,7 @@ class PositionSync:
             return
         recoverable = self._recoverable_accounts()
         failed = set()
+        generation = self._recovery.generation
         self._unanswered.found = False
         accounts = self.api.list_accounts() if account is None else [account]
         for index, acc in enumerate(accounts):
@@ -2142,6 +2153,10 @@ class PositionSync:
                 break
             again |= time.monotonic() - last_deal < POSITION_SETTLE_SECONDS
             self._watch_positions(acc)
+            # Reports were missed since the last sync, and the first answers after a
+            # new login may not agree yet, even if they show nothing unusual.
+            again |= self._synced_generation.get(account_key, 0) != generation
+            self._synced_generation[account_key] = generation
             if again:
                 self._recovery.request(account_key, POSITION_QUIET_SECONDS, True)
         self._refresh_trade_references()

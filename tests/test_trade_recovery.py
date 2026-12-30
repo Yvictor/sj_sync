@@ -2435,6 +2435,63 @@ class TestPositionConfirmation:
         key = ("2330", StockOrderCond.Cash, Action.Buy)
         assert sync._today(ACCOUNT) == {key: 1}
 
+    @pytest.mark.parametrize("threshold", [0, 60])
+    @pytest.mark.parametrize("closed_out", [True, False])
+    def test_first_sync_after_a_new_login_is_checked_again(
+        self, server, threshold, closed_out
+    ):
+        """The first answers may miss deals without showing anything unusual."""
+        make, margin = TestRepeatedDisconnection, StockOrderCond.MarginTrading
+        trades = [make.filled(server, "1", Action.Sell, margin)]
+        if not closed_out:
+            trades.append(make.filled(server, "2", Action.Buy, margin))
+        filled = [trade.status for trade in trades]
+        for trade in trades:
+            trade.status = server.status(Status.Submitted, [], order_quantity=1)
+            trade.status.id = trade.order.id
+        held_before = 1 if closed_out else 5
+        rows = [make.row(held_before, held_before, margin)]
+        server.api.list_trades.side_effect = lambda: list(trades)
+        server.api.list_positions.side_effect = lambda **_kwargs: list(rows)
+        server.api.update_status.side_effect = lambda *_args, **_kwargs: None
+        with PositionSync(server.api, sync_threshold=threshold) as sync:
+            assert idle(sync)
+            server.api.quote.emit(1)
+            server.api.quote.emit(0)
+            if closed_out:
+                rows.clear()
+            sync.sync_from_api()
+            assert sync._recovery._requests
+            for trade, status in zip(trades, filled):
+                trade.status = status
+            assert idle(sync)
+            assert [t.status.deal_quantity for t in sync.list_trades()] == [1] * len(
+                trades
+            )
+            local = sync._stock_positions.get(ACCOUNT, {}).get(("2330", margin))
+            if closed_out:
+                assert local is None
+            else:
+                assert (local.quantity, local.yd_offset_quantity) == (5, 1)
+            sync.sync_from_api()
+            assert not sync._recovery._requests
+
+    @pytest.mark.parametrize("bought_first", [True, False])
+    def test_deals_with_and_without_fractions_of_a_second(self, server, bought_first):
+        """A query may round the time of one deal and leave the report's of another."""
+        make, cash = TestRepeatedDisconnection, StockOrderCond.Cash
+        sold = make.filled(server, "1", Action.Sell, cash)
+        bought = make.filled(server, "2", Action.Buy, cash)
+        second = float(int(time.time()))
+        sold.status.deals[0].ts, bought.status.deals[0].ts = second, second + 0.1
+        sold.status.deals[0].seq = "000002"
+        bought.status.deals[0].seq = "1" if bought_first else "3"
+        server.api.list_trades.side_effect = lambda: [sold, bought]
+        server.api.update_status.side_effect = lambda *_args, **_kwargs: None
+        with PositionSync(server.api) as sync:
+            offsets = sync._sum_yd_offsets(server.account)
+            assert offsets["2330", cash, Action.Sell] == (0 if bought_first else 1)
+
     def test_smart_sync_tells_margin_from_short(self, server):
         """After a short sell only: margin 5 and short 1, not margin 4."""
         make = TestRepeatedDisconnection
