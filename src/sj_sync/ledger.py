@@ -9,8 +9,8 @@ from .shioaji_compat import Deal, Status, Trade
 # Reports up to this long after the first query may already be part of it.
 CLOCK_MARGIN_SECONDS = 1.0
 
-# An answer that keeps showing an earlier price is believed after this many.
-MAX_OLD_PRICE_ANSWERS = 2
+# After this long an answer with an earlier price means that it was changed back.
+PRICE_SETTLE_SECONDS = 10.0
 
 _RANK = {"Inactive": 0, "PendingSubmit": 1, "PreSubmitted": 2, "Submitted": 3}
 _RANK["PartFilled"] = 4
@@ -109,7 +109,7 @@ class TradeLedger:
         self.version = 0
         # Prices that a later report replaced; an old answer can bring them back.
         self._old_prices: Set[float] = set()
-        self._old_price_answers = 0
+        self._price_reported = float("-inf")
         self.absorb(trade)
 
     @property
@@ -145,14 +145,14 @@ class TradeLedger:
             if "modified_price" in self.fields:
                 self._old_prices.add(self.fields["modified_price"][1])
             self._old_prices.discard(fields["modified_price"])
-            self._old_price_answers = 0
+            self._price_reported = time.monotonic()
         self.fields.update((k, (self.version, v)) for k, v in fields.items())
 
     def _has_old_price(self, status: Any) -> bool:
         """Return whether a status shows a price that was changed since."""
         return (
             status.modified_price in self._old_prices
-            and self._old_price_answers <= MAX_OLD_PRICE_ANSWERS
+            and time.monotonic() - self._price_reported < PRICE_SETTLE_SECONDS
         )
 
     def is_overwritten(self, trade: Trade) -> bool:
@@ -235,8 +235,6 @@ class TradeLedger:
 
     def learn_answer(self, trade: Trade, version: int) -> None:
         """Merge a query answer that was requested at ``version``."""
-        if trade.status.modified_price in self._old_prices:
-            self._old_price_answers += 1
         if version == self.version and not self.disagrees(trade):
             self._answer = trade.status
         self.unclear_cancel &= _number(trade.status.cancel_quantity) <= (

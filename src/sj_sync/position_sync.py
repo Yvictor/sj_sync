@@ -76,8 +76,6 @@ TERMINAL_STATUSES = {Status.Filled, Status.Cancelled, Status.Failed}
 
 # Futures orders from other channels all have this number and hence the same ID.
 SHARED_SEQNO = "000000"
-# place_order() returns the Trade at most this long after the New report.
-NEW_ORDER_SECONDS = 30.0
 
 # Let the usual late New report or place_order() return before querying.
 UNRESOLVED_REPORT_SECONDS = 3.0
@@ -225,14 +223,14 @@ class PositionSync:
 
     def _trade_key(self, trade: Trade) -> Tuple[str, str]:
         """Return the stable account/order identity for a Native Trade."""
+        return self._resolve_key(self._base_key(trade), self._identity_of(trade), trade)
+
+    def _base_key(self, trade: Trade) -> Tuple[str, str]:
+        """Return account and order ID, which several orders can share."""
         order = getattr(trade, "order")
-        base = (
-            self._get_account_key(order.account),
-            self._order_id(
-                order.id, getattr(order, "seqno", ""), getattr(order, "ordno", "")
-            ),
+        return self._get_account_key(order.account), self._order_id(
+            order.id, getattr(order, "seqno", ""), getattr(order, "ordno", "")
         )
-        return self._resolve_key(base, self._identity_of(trade), trade)
 
     def _order_id(self, order_id: object, seqno: object, ordno: object) -> str:
         """Return an ID that tells orders with the shared number apart."""
@@ -312,10 +310,17 @@ class PositionSync:
             trade: The Trade to find a key for; None for a report
             is_new: Whether this is a New report
         """
-        if not self._live_trade_sync_enabled or "#" in base[1]:
+        if not self._live_trade_sync_enabled:
             return base
         with self._trade_lock:
             keys = self._order_keys.setdefault(base, [])
+            for key in keys:
+                # A query may have filled in the order number meanwhile.
+                tracked = self._trades.get(key)
+                if tracked is not None:
+                    current = self._identity_of(tracked)
+                    if not self._identities[key].conflicts(current):
+                        self._identities[key].learn(current)
             usable = [
                 key
                 for key in reversed(keys)
@@ -323,18 +328,21 @@ class PositionSync:
                 and (trade is not None or not self._is_past_order(key, is_new))
             ]
             held = [k for k in usable if trade and self._trades.get(k) is trade]
+            # The oldest key has the facts if a query shows later that a Trade
+            # without a number is an order already known from reports.
             exact = [
                 key
-                for key in usable
-                if identity.number and self._identities[key].number == identity.number
+                for key in reversed(usable)
+                if identity.number
+                and self._identities[key].number == identity.number
+                and not self._is_past_order(key, False)
             ]
-            found = [k for k in held if k in exact] or exact or held
+            if held and self._is_past_order(held[0], False):
+                exact = []
+            found = exact or held
             if not found:
-                found = [
-                    key
-                    for key in usable
-                    if trade is None or self._may_be_same(key, identity)
-                ]
+                # Two Trade objects are only the same order if the number says so.
+                found = [k for k in usable if trade is None or k not in self._trades]
             if found:
                 key = found[0]
                 self._identities[key].learn(identity)
@@ -351,15 +359,6 @@ class PositionSync:
                     if other != key and self._trades.get(other) is trade:
                         self._release_trade(other)
             return key
-
-    def _may_be_same(self, key: Tuple[str, str], identity: OrderIdentity) -> bool:
-        """Return whether a Trade object may belong to an order seen in reports.
-
-        Shioaji returns a new order without its number, shortly after the report.
-        """
-        known = self._identities[key]
-        age = time.monotonic() - known.created
-        return bool(identity.number) or not known.number or age < NEW_ORDER_SECONDS
 
     def _is_past_order(self, key: Tuple[str, str], is_new: bool) -> bool:
         """Return whether a report now must be for a later order with this ID."""
@@ -701,6 +700,7 @@ class PositionSync:
                 self._project_order_event(data)
                 self._replay_deferred_deals(key)
                 self._notify_user_callback(state, data)
+                self._replay_pending_order_events(key)
         except Exception as e:
             logger.error(f"Failed to resolve order report {key[1]}: {e}")
         finally:
@@ -935,9 +935,9 @@ class PositionSync:
         self, account_key: str, trade: Trade, versions: Dict[Tuple[str, str], int]
     ) -> bool:
         """Merge one queried Trade. Return whether to query again."""
-        key = self._trade_key(trade)
-        if key[0] != account_key or self._is_shared(trade):
+        if self._base_key(trade)[0] != account_key or self._is_shared(trade):
             return False
+        key = self._trade_key(trade)
         previous = self._trades.get(key)
         ledger = self._ledgers.get(key)
         repeat = False
@@ -1143,7 +1143,7 @@ class PositionSync:
             known = set(self._trades)
         # Not kept up to date, but listed as Shioaji does.
         shared = [t for t in self.api.list_trades() if self._is_shared(t)]
-        return trades + [t for t in shared if self._trade_key(t) not in known]
+        return trades + [t for t in shared if self._base_key(t) not in known]
 
     def close(self) -> None:
         """Stop background classification and synchronization work."""
@@ -1249,7 +1249,11 @@ class PositionSync:
                     or version == self._position_version(account_key)
                 ):
                     missed = known_deals - self._position_deals.get(account_key, set())
-                    if missed and not self._explains(account, missed, positions):
+                    # Without earlier positions nothing shows what the answer has.
+                    first = account_key not in self._position_deals
+                    if missed and (
+                        first or not self._explains(account, missed, positions)
+                    ):
                         # The answer may be older than these deals.
                         self._suspect_positions.add(account_key)
                         self._recovery.request(

@@ -259,6 +259,25 @@ class TestReconnect:
         assert wait_until(lambda: server.api.update_status.call_count == 3)
         assert idle(sync)
 
+    def test_follow_up_is_not_replaced_by_a_query_that_began_earlier(
+        self, server, sync, monkeypatch
+    ):
+        monkeypatch.setattr(recovery_module, "FOLLOW_UP_SECONDS", 0.2)
+        server.api.quote.emit(13)
+        assert wait_until(lambda: server.api.update_status.call_count == 1)
+        server.during_query = lambda: time.sleep(0.3)
+        sync._recovery.request(ACCOUNT, 0.05, forced=True)
+        assert wait_until(lambda: server.api.update_status.call_count == 3)
+
+    def test_first_positions_without_a_deal_of_the_day(self, server):
+        """Yesterday's 2 look like today's deal of 2, but the answer is behind."""
+        server.trade.status = server.status(Status.PartFilled, [("1", 2)])
+        server.answer = server.status(Status.PartFilled, [("1", 2)])
+        server.held = 2
+        with PositionSync(server.api) as sync:
+            server.held = 4
+            assert wait_until(lambda: held(sync) == 4)
+
     def test_positions_behind_the_trades_after_a_new_login(self, server, sync):
         server.api.quote.emit(1)
         server.api.quote.emit(0)
@@ -309,6 +328,7 @@ class TestReconnect:
 
     def test_replaced_trade_object_updates_the_users_reference(self, server, sync):
         users_trade = server.trade
+        users_trade.order.ordno = "A0001"
         server.trade = SimpleNamespace(**vars(users_trade))
         server.answer = server.status(Status.Filled, [("1", 5)])
         server.api.quote.emit(13)
@@ -710,15 +730,17 @@ class TestLedger:
         sync._query_trades(server.account)
         assert server.trade.status.modified_price == 102
 
-    def test_old_answer_does_not_bring_back_an_earlier_price(self, server, sync):
+    def test_old_answer_does_not_bring_back_an_earlier_price(
+        self, server, sync, monkeypatch
+    ):
         self.change_price(server, 101)
         self.change_price(server, 102, ts=4.0)
         server.answer.modified_price = 101
         assert sync._query_trades(server.account) is True
         assert server.trade.status.modified_price == 102
-        # The report of a change back can be missed, so a repeated answer counts.
-        for _ in range(3):
-            sync._query_trades(server.account)
+        # Later the same answer means that a change back was missed.
+        monkeypatch.setattr(ledger_module, "PRICE_SETTLE_SECONDS", 0)
+        sync._query_trades(server.account)
         assert server.trade.status.modified_price == 101
 
     def test_late_reduction_still_counts(self, server, sync):
@@ -874,6 +896,7 @@ class TestLedger:
         assert wait_until(lambda: server.trade.status.cancel_quantity == 5)
 
     def test_every_object_for_an_order_stays_up_to_date(self, server, sync):
+        server.trade.order.ordno = "A0001"
         first = server.trade
         for quantity in (1, 3, 5):
             server.trade = SimpleNamespace(**vars(server.trade))
@@ -1188,12 +1211,9 @@ class TestReusedOrderId:
         server.deal("2", quantity=3, ordno="A0002", code="2317")
         assert (old.status.deal_quantity, new.status.deal_quantity) == (2, 3)
 
-    def test_old_order_is_not_taken_for_a_new_one_without_a_number(
-        self, server, sync, monkeypatch
-    ):
-        """Same stock and side: only the time tells them apart."""
+    def test_old_order_is_not_taken_for_a_new_one_without_a_number(self, server, sync):
+        """Same stock and side, so only the order number tells them apart."""
         old = self.external(server, sync)
-        monkeypatch.setattr(position_sync_module, "NEW_ORDER_SECONDS", 0)
         new = self.native(server, code="2330")
         server.api.list_trades.side_effect = lambda: [new]
         assert sync.list_trades() == [old, new]
@@ -1206,11 +1226,18 @@ class TestReusedOrderId:
         assert old.order is new.order
         assert new.status.deal_quantity == 2
 
-    def test_late_return_of_place_order_is_the_same_order(self, server, sync):
+    def test_late_return_of_place_order_is_found_by_a_query(self, server, sync):
         old = self.external(server, sync)
-        new = self.native(server, code="2330")
+        new = server.trade = self.native(server, code="2330")
+
+        def query(*_args, **_kwargs):
+            new.order.ordno = "A0001"
+            server.update_status()
+
+        server.api.update_status.side_effect = query
         server.api.list_trades.side_effect = lambda: [new]
-        assert sync.list_trades() == [new]
+        sync.list_trades()
+        assert wait_until(lambda: sync.list_trades() == [new])
         server.deal("1", quantity=5)
         assert old.status.status == new.status.status == Status.Filled
 
@@ -1295,6 +1322,41 @@ class TestReusedOrderId:
         assert trades["b0001"].status.deal_quantity == 0
         assert trades["b0002"].status.deal_quantity == 2
         assert held(sync) == 2
+
+    def test_quick_cancel_of_the_shared_number(self, server, sync):
+        server.api.list_trades.side_effect = lambda: []
+        seen = []
+        sync.set_order_callback(
+            lambda _state, data: seen.append(data["operation"]["op_type"])
+        )
+        self.new_order(server, "b0001", seqno="000000")
+        server.report(
+            OrderState.StockOrder,
+            {
+                "operation": {"op_type": "Cancel", "op_code": "00", "op_msg": ""},
+                "order": {
+                    "id": "order-1",
+                    "seqno": "000000",
+                    "ordno": "b0001",
+                    "account": {"broker_id": "9100", "account_id": "1234567"},
+                },
+                "status": {"exchange_ts": time.time() + 9, "cancel_quantity": 5},
+            },
+        )
+        assert wait_until(lambda: seen == ["New", "Cancel"], timeout=4)
+        trade = sync._trades[(ACCOUNT, "order-1#b0001")]
+        assert trade.status.status == Status.Cancelled
+
+    def test_shared_number_on_the_next_day(self, server, sync, monkeypatch):
+        server.api.list_trades.side_effect = lambda: []
+        self.new_order(server, "b0001", seqno="000000")
+        assert wait_until(lambda: len(sync.list_trades()) == 2, timeout=4)
+        server.deal("7", quantity=5, seqno="000000", ordno="b0001001")
+        self.next_day(monkeypatch)
+        self.new_order(server, "b0001", seqno="000000", action="Sell")
+        assert wait_until(lambda: len(sync.list_trades()) == 3, timeout=4)
+        new = sync.list_trades()[-1]
+        assert (new.order.action, new.status.deal_quantity) == (Action.Sell, 0)
 
     def test_query_of_the_shared_number_is_ignored(self, server, sync):
         shared = SimpleNamespace(

@@ -88,6 +88,7 @@ class _Request:
         self.forced = False
         self.follow_up = False
         self.confirm_at = 0.0
+        self.started = 0.0
         self.attempts = 0
         self.waits = 0
         self.rechecks = 0
@@ -241,7 +242,7 @@ class RecoveryScheduler:
                     due = max(request.due, self._last_run + SPACING_SECONDS)
                     timeout = due - time.monotonic()
                     if timeout <= 0:
-                        self._last_run = time.monotonic()
+                        self._last_run = request.started = time.monotonic()
                         return account_key, request, request.revision
                 self._cond.wait(timeout)
             return None
@@ -294,7 +295,7 @@ class RecoveryScheduler:
                 request.forced = True
                 return
             request.waits = 0
-            if now >= request.confirm_at:
+            if request.started >= request.confirm_at:
                 request.confirm_at = 0.0
             if request.follow_up:
                 request.follow_up = False
