@@ -1,5 +1,6 @@
 """Recovery of Trades and positions after missed reports (Shioaji 1.2/1.3)."""
 
+import datetime
 import threading
 import time
 from types import SimpleNamespace
@@ -8,6 +9,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from sj_sync import PositionSync
+from sj_sync import ledger as ledger_module
 from sj_sync import position_sync as position_sync_module
 from sj_sync import recovery as recovery_module
 from sj_sync.ledger import TradeLedger
@@ -36,7 +38,10 @@ def fast_timers(monkeypatch):
     monkeypatch.setattr(recovery_module, "MIN_INTERVAL_SECONDS", 0.02)
     monkeypatch.setattr(recovery_module, "RETRY_SECONDS", (0.03,))
     monkeypatch.setattr(recovery_module, "RECHECK_SECONDS", (0.1, 0.1, 0.1))
+    monkeypatch.setattr(position_sync_module, "MAX_ATTEMPTS", 3)
+    monkeypatch.setattr(recovery_module, "WAIT_SECONDS", (0.02,))
     monkeypatch.setattr(recovery_module, "SPACING_SECONDS", 0.0)
+    monkeypatch.setattr(position_sync_module, "POSITION_SETTLE_SECONDS", 0.05)
     monkeypatch.setattr(position_sync_module, "UNRESOLVED_REPORT_SECONDS", 0.1)
     monkeypatch.setattr(position_sync_module, "POSITION_QUIET_SECONDS", 0.05)
     monkeypatch.setattr(position_sync_module, "RECHECK_SECONDS", 0.05)
@@ -143,11 +148,11 @@ class Server:
     def report(self, state, data):
         self.api.set_order_callback.call_args.args[0](state, data)
 
-    def deal(self, seq, quantity=1, event_seq=None):
+    def deal(self, seq, quantity=1, event_seq=None, seqno="000001", ordno="A0001"):
         data = {
             "trade_id": "order-1",
-            "seqno": "000001",
-            "ordno": "A0001",
+            "seqno": seqno,
+            "ordno": ordno,
             "exchange_seq": seq,
             "broker_id": "9100",
             "account_id": "1234567",
@@ -192,6 +197,7 @@ def sync(server):
     with PositionSync(server.api) as instance:
         server.api.update_status.reset_mock()
         server.api.list_positions.reset_mock()
+        instance._unexplained_until.clear()  # As if created a while ago.
         yield instance
 
 
@@ -251,6 +257,10 @@ class TestReconnect:
         time.sleep(0.15)
         server.api.update_status.assert_not_called()
 
+        # Syncing without a new login must not query either.
+        sync.sync_from_api()
+        server.api.update_status.assert_not_called()
+
         # A new login works again, and the user syncs as documented.
         server.api.quote.emit(0)
         server.answer = server.status(Status.Filled, [("1", 5)])
@@ -298,19 +308,25 @@ class TestReconnect:
 
 @live_sync_only
 class TestEventCallback:
-    def test_gap_recovery_works_without_session_events(self, server):
-        server.api.quote = None
+    @pytest.mark.parametrize("broken", ["missing", "failing"])
+    def test_no_automatic_query_without_session_events(self, server, broken):
+        session = server.api.quote
+        original = session.on_event_wrap
+        if broken == "missing":
+            server.api.quote = None
+        else:
+            session.set_event_callback = Mock(side_effect=RuntimeError("closed"))
         with PositionSync(server.api) as sync:
+            assert session.on_event_wrap == original
+            server.api.update_status.reset_mock()
             server.deal("1", event_seq=1)
-            server.answer = server.status(Status.PartFilled, [("1", 1), ("2", 4)])
-            server.held = 5
             server.deal("9", event_seq=3)
-            assert wait_until(lambda: held(sync) == 5)
-
-    def test_failing_registration_does_not_break_creation(self, server):
-        server.api.quote.set_event_callback = Mock(side_effect=RuntimeError("closed"))
-        with PositionSync(server.api) as sync:
-            assert sync.list_trades() == [server.trade]
+            time.sleep(0.1)
+            server.api.update_status.assert_not_called()
+            # The user can still sync, as before.
+            server.held = 5
+            sync.sync_from_api()
+            assert held(sync) == 5
 
     def test_user_callback_still_runs_if_observing_fails(self, server, sync):
         seen = []
@@ -551,6 +567,27 @@ class TestNeverQueriesWhileDisconnected:
             assert held(sync) == 2
             server.api.list_positions.assert_not_called()
 
+    def test_smart_sync_checks_right_before_the_request(self, server):
+        with PositionSync(server.api, sync_threshold=1) as sync:
+            server.api.list_positions.reset_mock()
+            version = sync._position_version
+
+            def lose_connection(account_key):
+                server.api.quote.emit(12)
+                return version(account_key)
+
+            sync._position_version = lose_connection
+            sync.list_positions()
+            server.api.list_positions.assert_not_called()
+
+    def test_connection_lost_between_two_accounts_at_creation(self, server):
+        server.api.futopt_account = SimpleNamespace(
+            **{**vars(server.account), "account_id": "7654321"}
+        )
+        server.during_query = lambda: server.api.quote.emit(12)
+        with PositionSync(server.api):
+            assert server.api.update_status.call_count == 1
+
     def test_manual_sync_waits_for_the_connection(self, server, sync):
         server.api.quote.emit(12)
         server.answer = server.status(Status.Filled, [("1", 5)])
@@ -653,6 +690,51 @@ class TestLedger:
                 "contract": {"security_type": "STK", "code": "2330"},
             },
         )
+
+    def test_newer_price_survives_a_later_deal(self, server, sync):
+        self.change_price(server, 101)
+        server.answer.modified_price = 102
+        sync._query_trades(server.account)
+        server.deal("1")
+        assert server.trade.status.modified_price == 102
+
+    def test_direct_query_with_an_old_answer_is_repaired(self, server, sync):
+        server.deal("1", quantity=2)
+        server.api.update_status(server.account)
+        assert server.trade.status.deal_quantity == 0
+        assert sync.list_trades()[0].status.deal_quantity == 2
+
+    def test_old_answer_does_not_undo_a_confirmed_reduction(self, server, sync):
+        server.answer = server.status(Status.Filled, [("1", 3)], cancelled=2)
+        sync._query_trades(server.account)
+        server.answer = server.status(Status.Submitted)
+        sync._query_trades(server.account)
+        status = server.trade.status
+        assert (status.deal_quantity, status.cancel_quantity) == (3, 2)
+        assert status.status == Status.Filled
+
+    def test_second_reduction_is_asked_for_until_it_shows(self, server, sync):
+        server.answer = server.status(Status.Submitted, cancelled=2)
+        sync._query_trades(server.account)
+        calls = server.api.update_status.call_count
+        server.cancel(1, op_type="UpdateQty", ts=time.time() + 60)
+        assert wait_until(lambda: server.api.update_status.call_count >= calls + 2)
+        server.answer = server.status(Status.Submitted, cancelled=3)
+        assert wait_until(lambda: server.trade.status.cancel_quantity == 3)
+
+    def test_cancel_after_a_missed_deal_shows_what_was_cancelled(self, server, sync):
+        server.cancel(3)
+        assert server.trade.status.cancel_quantity == 3
+        server.answer = server.status(Status.Cancelled, [("1", 2)], cancelled=3)
+        assert wait_until(lambda: server.trade.status.deal_quantity == 2)
+
+    def test_malformed_deal_does_not_raise(self, server, sync):
+        seen = []
+        sync.set_order_callback(lambda state, data: seen.append(data))
+        with patch.object(sync, "_project_deal_event", side_effect=KeyError("ts")):
+            server.deal("1")
+        assert len(seen) == 1
+        assert held(sync) == 1
 
     def test_reduction_report_after_manual_sync_counts_once(self, server, sync):
         server.answer = server.status(Status.Submitted, cancelled=2)
@@ -797,6 +879,13 @@ class TestPositionConfirmation:
         assert result is RecoveryResult.DONE
         assert held(sync) == 2
 
+    def test_deal_already_in_the_first_positions_is_corrected(self, server):
+        server.held = 2
+        with PositionSync(server.api) as sync:
+            server.answer = server.status(Status.PartFilled, [("1", 2)])
+            server.deal("1", quantity=2)
+            assert wait_until(lambda: held(sync) == 2)
+
     def test_position_answer_ahead_of_the_deal_report(self, server, sync):
         server.held = 1
         sync._recover_positions(server.account, ACCOUNT, False)
@@ -812,6 +901,35 @@ class TestPositionConfirmation:
         # A report for a deal that was already in it is corrected again.
         server.deal("1", quantity=3)
         assert wait_until(lambda: held(sync) == 3)
+
+    def test_old_answers_right_after_a_deal_are_not_believed(
+        self, server, sync, monkeypatch
+    ):
+        monkeypatch.setattr(position_sync_module, "POSITION_SETTLE_SECONDS", 60)
+        server.deal("1", quantity=2)
+        time.sleep(0.06)
+        for final in (False, False, True):
+            sync._recover_positions(server.account, ACCOUNT, final)
+            assert held(sync) == 2
+
+    def test_last_answer_is_not_believed_unless_repeated(self, server, sync):
+        for quantity in (1, 2, 3):
+            server.held = quantity
+            sync._recover_positions(server.account, ACCOUNT, quantity == 3)
+        assert held(sync) == 0
+
+    def test_partly_updated_answer_is_not_applied(self, server, sync):
+        """Reported 2, missed 1 more, and the positions only show 1."""
+        server.deal("1", quantity=2)
+        server.answer = server.status(Status.PartFilled, [("1", 2), ("2", 1)])
+        sync._query_trades(server.account)
+        time.sleep(0.06)
+        server.held = 1
+        sync._recover_positions(server.account, ACCOUNT, False)
+        assert held(sync) == 2
+        server.held = 3
+        sync._recover_positions(server.account, ACCOUNT, False)
+        assert held(sync) == 3
 
     def test_constant_trading_does_not_block_recovery(self, server, sync, monkeypatch):
         monkeypatch.setattr(position_sync_module, "POSITION_QUIET_SECONDS", 60)
@@ -878,7 +996,13 @@ class TestPositionConfirmation:
             ([("Sell", 2, "Cancelled", "Common")], 2),
             ([("Buy", 2, "Filled", "Common"), ("Sell", 2, "Filled", "Common")], 0),
             ([("Sell", 2, "Filled", "Common"), ("Buy", 2, "Filled", "Common")], 2),
+            (
+                [("Buy", 1, "Filled", "Common")]
+                + [("Sell", 1, "Filled", "Common")] * 2,
+                1,
+            ),
             ([("Sell", 100, "Filled", "IntradayOdd")], 0),
+            ([("Sell", 500, "Filled", "IntradayOdd")] * 2, 1),
         ],
     )
     def test_yesterday_offset(self, server, sync, rows, offset):
@@ -904,6 +1028,117 @@ class TestPositionConfirmation:
         server.api.list_trades.side_effect = lambda: trades
         offsets = sync._sum_yd_offsets(server.account)
         assert offsets.get(("2330", StockOrderCond.Cash, Action.Sell), 0) == offset
+
+
+@live_sync_only
+class TestReusedOrderId:
+    """The ID is a hash of a number that the servers use again."""
+
+    @staticmethod
+    def new_order(server, ordno, seqno="000001", action="Buy"):
+        server.report(
+            OrderState.StockOrder,
+            {
+                "operation": {"op_type": "New", "op_code": "00", "op_msg": ""},
+                "order": {
+                    "id": "order-1",
+                    "seqno": seqno,
+                    "ordno": ordno,
+                    "account": {"broker_id": "9100", "account_id": "1234567"},
+                    "action": action,
+                    "price": 100.0,
+                    "quantity": 5,
+                    "order_type": "ROD",
+                    "price_type": "LMT",
+                    "order_cond": "Cash",
+                    "order_lot": "Common",
+                    "custom_field": "",
+                },
+                "status": {
+                    "id": "order-1",
+                    "exchange_ts": time.time(),
+                    "modified_price": 0.0,
+                    "cancel_quantity": 0,
+                    "order_quantity": 5,
+                    "web_id": "137",
+                },
+                "contract": {"security_type": "STK", "exchange": "TSE", "code": "2330"},
+            },
+        )
+
+    @staticmethod
+    def next_day(monkeypatch):
+        tomorrow = ledger_module.trading_day() + datetime.timedelta(days=1)
+        monkeypatch.setattr(ledger_module, "trading_day", lambda: tomorrow)
+        monkeypatch.setattr(position_sync_module, "trading_day", lambda: tomorrow)
+
+    def test_new_order_does_not_change_the_old_trade(self, server, sync):
+        old = server.trade
+        self.new_order(server, "A0001")
+        server.deal("1", quantity=5)
+        assert old.status.status == Status.Filled
+
+        self.new_order(server, "A0002")
+        key = (ACCOUNT, "order-1")
+        assert wait_until(lambda: sync._trades.get(key) not in (None, old))
+        new = sync.list_trades()[0]
+        assert old.order.ordno == "A0001"
+        assert old.status.deal_quantity == 5
+        assert new.order.ordno == "A0002"
+        assert (new.status.status, new.status.deal_quantity) == (Status.Submitted, 0)
+
+    def test_replacing_object_for_another_order_leaves_the_old_alone(
+        self, server, sync
+    ):
+        old = server.trade
+        self.new_order(server, "A0001")
+        server.deal("1", quantity=5)
+        server.trade = SimpleNamespace(
+            order=SimpleNamespace(**{**vars(old.order), "ordno": "A0002"}),
+            contract=old.contract,
+            status=server.status(Status.Submitted),
+        )
+        assert sync.list_trades() == [server.trade]
+        assert server.trade.status.deal_quantity == 0
+        assert old.order.ordno == "A0001"
+
+    def test_same_deal_number_on_the_next_day_counts(self, server, sync, monkeypatch):
+        server.deal("7", quantity=5)
+        self.next_day(monkeypatch)
+        server.deal("7", quantity=1)
+        assert held(sync) == 6
+
+    def test_reserved_order_fills_on_the_next_day(self, server, sync, monkeypatch):
+        self.new_order(server, "")
+        self.next_day(monkeypatch)
+        server.deal("1", quantity=5)
+        assert server.trade.status.status == Status.Filled
+
+    def test_orders_with_the_shared_number_are_kept_apart(self, server, sync):
+        server.api.list_trades.side_effect = lambda: []
+        for ordno in ("b0001", "b0002"):
+            self.new_order(server, ordno, seqno="000000")
+        assert wait_until(lambda: len(sync.list_trades()) == 3, timeout=4)
+        trades = {t.order.ordno: t for t in sync.list_trades() if t != server.trade}
+        assert set(trades) == {"b0001", "b0002"}
+
+        server.deal("1", quantity=2, seqno="000000", ordno="b0002abc")
+        assert trades["b0001"].status.deal_quantity == 0
+        assert trades["b0002"].status.deal_quantity == 2
+        assert held(sync) == 2
+
+    def test_query_of_the_shared_number_is_ignored(self, server, sync):
+        shared = SimpleNamespace(
+            order=SimpleNamespace(
+                **{**vars(server.trade.order), "seqno": "000000", "ordno": "b0001"}
+            ),
+            contract=server.trade.contract,
+            status=server.status(Status.Filled, [("1", 5)]),
+        )
+        server.api.list_trades.side_effect = lambda: [server.trade, shared]
+        sync._query_trades(server.account)
+        assert server.trade.status.deal_quantity == 0
+        assert sync.list_trades() == [server.trade, shared]
 
 
 @live_sync_only

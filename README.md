@@ -196,6 +196,11 @@ recovers from this automatically, with nothing to configure:
 - Shioaji stops reconnecting after about one minute. Log in again, then call
   `sync.sync_from_api()`.
 - Combo order Trades are not covered.
+- Futures orders placed through other channels all have the number `000000` and share
+  one ID. They are updated from reports only, because a query mixes them up.
+- Order IDs can be used again, even on the same day. A new order gets its own Trade
+  when its order number, side or trading day shows that it is a different one.
+- Without session events (a warning is logged) nothing is recovered automatically.
 
 On a new installation of Shioaji 1.2.x or 1.3.x, also install `"sentry-sdk<3"`;
 `import shioaji` fails with `sentry-sdk` 3.1.0.

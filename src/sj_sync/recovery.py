@@ -15,6 +15,8 @@ SESSION_RECONNECTED = 13
 
 FOLLOW_UP_SECONDS = 5.0
 RECHECK_SECONDS = (5.0, 10.0, 30.0, 60.0)
+MAX_ATTEMPTS = len(RECHECK_SECONDS)
+WAIT_SECONDS = (1.0, 1.0, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0)
 MIN_INTERVAL_SECONDS = 1.0
 RETRY_SECONDS = (2.0, 5.0, 10.0, 30.0, 60.0)
 # Keeps many accounts below Shioaji's limit of 25 account queries per 5 seconds.
@@ -84,6 +86,7 @@ class _Request:
         self.follow_up = False
         self.confirm_at = 0.0
         self.attempts = 0
+        self.waits = 0
         self.rechecks = 0
         self.revision = 0
 
@@ -100,7 +103,7 @@ class RecoveryScheduler:
         self,
         accounts: Callable[[], List[str]],
         needed: Callable[[str], bool],
-        recover: Callable[[str, bool], RecoveryResult],
+        recover: Callable[[str, int], RecoveryResult],
     ) -> None:
         self._accounts = accounts
         self._needed = needed
@@ -120,12 +123,6 @@ class RecoveryScheduler:
         """Return whether requests may be sent."""
         with self._cond:
             return self._connected and not self._closed
-
-    @property
-    def reconnecting(self) -> bool:
-        """Return whether Shioaji is down but still trying to reconnect."""
-        with self._cond:
-            return not self._connected and not self._abandoned
 
     @property
     def generation(self) -> int:
@@ -155,14 +152,6 @@ class RecoveryScheduler:
                 self._all_accounts = True
                 self._start()
             self._cond.notify_all()
-
-    def on_session_alive(self) -> None:
-        """Leave the abandoned state after the user logged in again."""
-        with self._cond:
-            if self._abandoned:
-                self._connected = True
-                self._abandoned = False
-                self._cond.notify_all()
 
     def request_all(self) -> None:
         """Ask for every account to be recovered once connected."""
@@ -255,8 +244,7 @@ class RecoveryScheduler:
             account_key, request, revision = item
             try:
                 if request.forced or self._needed(account_key):
-                    final = request.rechecks >= len(RECHECK_SECONDS)
-                    result = self._recover(account_key, final)
+                    result = self._recover(account_key, request.rechecks)
                 else:
                     result = RecoveryResult.DONE
             except Exception as e:
@@ -283,9 +271,14 @@ class RecoveryScheduler:
                 return
             request.attempts = 0
             if result is RecoveryResult.WAIT:
-                request.due = now + MIN_INTERVAL_SECONDS
+                # Constant trading must not use up the daily query limits.
+                request.due = (
+                    now + WAIT_SECONDS[min(request.waits, len(WAIT_SECONDS) - 1)]
+                )
+                request.waits += 1
                 request.forced = True
                 return
+            request.waits = 0
             if request.follow_up:
                 request.follow_up = False
                 request.confirm_at = now + FOLLOW_UP_SECONDS
